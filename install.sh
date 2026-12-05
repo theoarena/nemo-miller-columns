@@ -128,22 +128,77 @@ install_deps() {
       sudo apt-get update
       sudo apt-get install -y "${missing[@]}"
     fi
+    install_preview_deps
     return
   fi
 
-  if deps_installed; then
+  if ! deps_installed; then
+    echo "Installing system dependencies..."
+    if command -v dnf >/dev/null 2>&1; then
+      sudo dnf install -y nemo nemo-python python3-gobject gtk3
+    elif command -v pacman >/dev/null 2>&1; then
+      sudo pacman -S --needed --noconfirm nemo nemo-python python-gobject gtk3
+    elif command -v zypper >/dev/null 2>&1; then
+      sudo zypper install -y nemo python-nemo python3-gobject typelib-1_0-Gtk-3_0
+    else
+      echo "Warning: Could not detect package manager. Ensure nemo, nemo-python, and GTK 3 Python bindings are installed." >&2
+    fi
+  fi
+  install_preview_deps
+}
+
+# PDF and media preview. A failure here must not abort the core install:
+# the pane keeps the icon when the typelib is missing. ``deps_installed``
+# stays core-only for the same reason.
+install_optional_packages() {
+  local label="$1"
+  shift
+  echo "Installing optional ${label} packages ($*)..."
+  if ! "$@"; then
+    echo "Warning: optional ${label} packages were not installed. PDF and media preview stay on the icon until those packages are available." >&2
+  fi
+}
+
+install_preview_deps() {
+  if command -v apt-get >/dev/null 2>&1 && command -v dpkg >/dev/null 2>&1; then
+    install_optional_packages "PDF and media preview" sudo apt-get install -y \
+      gir1.2-poppler-0.18 \
+      gir1.2-gstreamer-1.0 \
+      gir1.2-gst-plugins-base-1.0 \
+      gstreamer1.0-plugins-good \
+      gstreamer1.0-gtk3
+    install_optional_packages "extra media codecs" sudo apt-get install -y \
+      gstreamer1.0-plugins-bad \
+      gstreamer1.0-libav
     return
   fi
-
-  echo "Installing system dependencies..."
   if command -v dnf >/dev/null 2>&1; then
-    sudo dnf install -y nemo nemo-python python3-gobject gtk3
-  elif command -v pacman >/dev/null 2>&1; then
-    sudo pacman -S --needed --noconfirm nemo nemo-python python-gobject gtk3
-  elif command -v zypper >/dev/null 2>&1; then
-    sudo zypper install -y nemo python-nemo python3-gobject typelib-1_0-Gtk-3_0
-  else
-    echo "Warning: Could not detect package manager. Ensure nemo, nemo-python, and GTK 3 Python bindings are installed." >&2
+    # Fedora names: poppler-glib, gstreamer1-plugins-good-gtk (gtksink).
+    install_optional_packages "PDF and media preview" sudo dnf install -y \
+      poppler-glib \
+      gstreamer1 \
+      gstreamer1-plugins-base \
+      gstreamer1-plugins-good \
+      gstreamer1-plugins-good-gtk
+    return
+  fi
+  if command -v pacman >/dev/null 2>&1; then
+    # Arch: gst-plugin-gtk is the gtksink package (extra/gst-plugin-gtk).
+    install_optional_packages "PDF and media preview" sudo pacman -S --needed --noconfirm \
+      poppler-glib \
+      gst-plugins-base \
+      gst-plugins-good \
+      gst-plugin-gtk \
+      gst-libav
+    return
+  fi
+  if command -v zypper >/dev/null 2>&1; then
+    install_optional_packages "PDF and media preview" sudo zypper install -y \
+      typelib-1_0-Poppler-0_18 \
+      typelib-1_0-Gst-1_0 \
+      gstreamer-plugins-good \
+      gstreamer-plugins-good-gtk
+    return
   fi
 }
 

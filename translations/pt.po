@@ -118,3 +118,30 @@ msgstr "Nenhum arquivo selecionado"
 
 msgid "Miller Columns (Ctrl+4)"
 msgstr "Miller Columns (Ctrl+4)"
+
+msgid "New Document"
+msgstr "Novo Documento"
+
+msgid "Empty Document"
+msgstr "Documento Vazio"
+
+msgid "Open in Terminal"
+msgstr "Abrir no Terminal"
+
+msgid "Open as Root"
+msgstr "Abrir como Root"
+
+msgid "Play"
+msgstr "Reproduzir"
+
+msgid "Pause"
+msgstr "Pausar"
+
+msgid "Page %d of %d"
+msgstr "Página %d de %d"
+
+msgid "Previous"
+msgstr "Anterior"
+
+msgid "Next"
+msgstr "Próximo"

@@ -24,6 +24,9 @@ class I18nTests(unittest.TestCase):
         install(languages=["pt"])
         self.assertEqual(_("Empty folder"), "Pasta vazia")
         self.assertEqual(_("Loading…"), "Carregando…")
+        self.assertEqual(_("Open in Terminal"), "Abrir no Terminal")
+        self.assertEqual(_("New Document"), "Novo Documento")
+        self.assertEqual(_("Empty Document"), "Documento Vazio")
         self.assertEqual(ngettext("%d item", "%d items", 1) % 1, "1 item")
         self.assertEqual(ngettext("%d item", "%d items", 2) % 2, "2 itens")
 

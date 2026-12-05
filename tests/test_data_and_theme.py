@@ -556,6 +556,27 @@ class DataAndThemeTests(unittest.TestCase):
             self.assertIn("line-0", preview)
             self.assertNotIn("line-20", preview)
 
+            deferred = get_file_metadata(py_path, read_text=False)
+            self.assertEqual(set(deferred), _METADATA_KEYS)
+            self.assertEqual(deferred["preview_kind"], "text")
+            self.assertEqual(deferred["preview_text"], "")
+
+            for name, body, kind in (
+                ("notes.md", b"# Title\n", "markdown"),
+                ("spec.pdf", b"%PDF-1.4", "pdf"),
+                ("clip.mp4", b"\x00\x00\x00", "video"),
+                ("song.mp3", b"ID3", "audio"),
+            ):
+                path = os.path.join(tmp, name)
+                with open(path, "wb") as handle:
+                    handle.write(body)
+                meta = get_file_metadata(path)
+                self.assertEqual(meta["preview_kind"], kind, name)
+                if kind == "markdown":
+                    self.assertIn("Title", meta["preview_text"])
+                else:
+                    self.assertEqual(meta["preview_text"], "")
+
     def test_mtime_human_matches_local_strftime(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "note.txt")

@@ -72,7 +72,14 @@ CONTEXT_MENU_LABELS = (
 # Blank-area menu. Dynamic actions/scripts/extensions sit between Paste
 # and Properties when that section is non-empty.
 # @tags: #type/constant #scope/widget
-BACKGROUND_MENU_LABELS = ("New Folder", "Paste", "Properties")
+BACKGROUND_MENU_LABELS = (
+    "New Folder",
+    "New Document",
+    "Paste",
+    "Open in Terminal",
+    "Open as Root",
+    "Properties",
+)
 
 # These need exactly one row. A multi-selection has no single path to rename,
 # copy, or open in a tab. Properties accepts every selected path.
@@ -147,6 +154,10 @@ class ColumnMenuMixin:
         @tags: #scope/file-ops #scope/navigation #action/bind #scope/widget #type/helper
         """
         def restore() -> bool:
+            """Re-grab rename focus after the context menu closes.
+
+            @tags: #scope/widget #scope/navigation #action/bind #type/helper
+            """
             if getattr(self, "_dead", False) or getattr(row, "rename_widget", None) is not rename_widget:
                 return False
             toplevel = self.get_toplevel()
@@ -279,8 +290,22 @@ class ColumnMenuMixin:
         menu = Gtk.Menu()
         target = self._menu_target(background)
         if background:
+            import miller.data as data
+
             self._append_fixed_item(menu, "New Folder", True)
+            self._append_new_document(menu)
             self._append_fixed_item(menu, "Paste", True)
+            # The separator belongs to the terminal pair. When both are
+            # hidden, the dynamic section still inserts its own.
+            launchers = []
+            if data.terminal_available(self.directory_path):
+                launchers.append("Open in Terminal")
+            if data.root_launch_available(self.directory_path):
+                launchers.append("Open as Root")
+            if launchers:
+                menu.append(Gtk.SeparatorMenuItem())
+                for label in launchers:
+                    self._append_fixed_item(menu, label, True)
             dynamic = list(action_items(self, target))
             scripts = scripts_menu_item(self, target)
             if scripts is not None:
@@ -339,8 +364,9 @@ class ColumnMenuMixin:
         Rename, copy path, and open-in-tab need one row. Properties
         stays on when one or more rows are selected. “Open With” needs
         files only. New folder and paste do not need a selection.
-        The background menu only offers New Folder, Paste, and
-        Properties of the folder.
+        The background menu offers the labels in ``BACKGROUND_MENU_LABELS``.
+        Terminal, root, and New Document are omitted by the builder when
+        they do not apply; a row that was built stays sensitive.
 
         Args:
             label: English msgid from the menu constants.
@@ -380,6 +406,8 @@ class ColumnMenuMixin:
             "Open in New Tab": self._menu_new_tab,
             "Open in New Window": self._menu_new_window,
             "New Folder": self._menu_new_folder,
+            "Open in Terminal": self._menu_open_terminal,
+            "Open as Root": self._menu_open_as_root,
             "Cut": self._menu_cut,
             "Copy": self._menu_copy,
             "Paste": self.paste_clipboard,
@@ -419,12 +447,73 @@ class ColumnMenuMixin:
             return
         self.open_in_new_window(entry.path)
 
+    def _append_new_document(self, menu: Gtk.Menu) -> None:
+        """Append New Document when a Templates directory is configured.
+
+        ``list_document_templates`` returns None when XDG left Templates
+        unset (the directory is missing or equal to ``$HOME``). An empty
+        list still shows the submenu so Empty Document is reachable.
+        Looked up on ``miller.data`` so tests can hide or fill the list
+        without a real Templates folder.
+
+        @tags: #scope/widget #scope/file-ops #action/render #action/read #type/helper
+        """
+        import miller.data as data
+
+        templates = data.list_document_templates()
+        if templates is None:
+            return
+        root = Gtk.MenuItem(label=_("New Document"))
+        submenu = Gtk.Menu()
+        for label, path in templates:
+            item = Gtk.MenuItem(label=label)
+            item.connect("activate", self._on_new_document, path)
+            submenu.append(item)
+        empty = Gtk.MenuItem(label=_("Empty Document"))
+        empty.connect("activate", self._on_new_document, None)
+        submenu.append(empty)
+        root.set_submenu(submenu)
+        menu.append(root)
+
+    def _on_new_document(self, _item: Gtk.MenuItem, template) -> None:
+        """Create the document, select it, and start the inline rename.
+
+        @tags: #scope/file-ops #action/write #scope/widget #side-effect/filesystem
+        """
+        import miller.data as data
+
+        self._set_search_query("")
+        created = data.create_document(self.directory_path, template)
+        if not created:
+            return
+        self.refresh()
+        self.select_name(os.path.basename(created))
+        self.begin_rename()
+
     def _menu_new_folder(self) -> None:
         """_menu_new_folder.
 
         @tags: #scope/file-ops #action/write #scope/widget
         """
         self.create_folder()
+
+    def _menu_open_terminal(self) -> None:
+        """Open a terminal in this column's directory.
+
+        @tags: #scope/file-ops #action/write #scope/widget #action/navigate
+        """
+        import miller.data as data
+
+        data.open_terminal(self.directory_path)
+
+    def _menu_open_as_root(self) -> None:
+        """Open this column's directory in Nemo as root.
+
+        @tags: #scope/file-ops #action/write #scope/widget #action/navigate #security/path-validation
+        """
+        import miller.data as data
+
+        data.open_as_root(self.directory_path)
 
     def _menu_cut(self) -> None:
         """_menu_cut.

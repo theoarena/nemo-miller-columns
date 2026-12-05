@@ -17,7 +17,8 @@ import gi
 
 gi.require_version("Gdk", "3.0")
 gi.require_version("Gtk", "3.0")
-from gi.repository import Gdk, Gtk
+gi.require_version("Pango", "1.0")
+from gi.repository import Gdk, Gtk, Pango
 
 # Kept so a second install_theme() call can return without adding another
 # provider. StyleContext stacks providers, and a duplicate is painful to remove.
@@ -237,6 +238,45 @@ def build_css() -> str:
   font-family: monospace;
 }
 
+.mc-preview-markdown {
+  background-color: shade(@theme_bg_color, 0.97);
+  color: @theme_fg_color;
+  border-radius: 8px;
+  border-width: 1px;
+  border-style: solid;
+  border-color: alpha(@theme_fg_color, 0.16);
+  padding: 8px;
+  font-family: sans;
+}
+
+.mc-preview-media {
+  background-color: transparent;
+  color: @theme_fg_color;
+}
+
+.mc-preview-play {
+  min-width: 40px;
+  min-height: 40px;
+  padding: 0;
+  background-color: @theme_selected_bg_color;
+  color: @theme_selected_fg_color;
+  border-width: 0;
+  outline-width: 0;
+  box-shadow: none;
+}
+
+.mc-preview-play:hover {
+  background-color: shade(@theme_selected_bg_color, 1.1);
+}
+
+.mc-preview-play:active {
+  background-color: shade(@theme_selected_bg_color, 0.9);
+}
+
+.mc-preview-play image {
+  color: @theme_selected_fg_color;
+}
+
 .mc-preview-tile {
   border-radius: 16px;
 }
@@ -445,6 +485,62 @@ def _srgb_channel_to_linear(channel: float) -> float:
         return channel / 12.92
     return ((channel + 0.055) / 1.055) ** 2.4
 
+
+def apply_markdown_tags(textview: Gtk.TextView) -> dict:
+    """Install preview tag styles on ``textview`` and return them by name.
+
+    Text tags do not follow the stylesheet, so heading scale, emphasis,
+    and the link underline live here next to the preview CSS. Colors are
+    taken from the theme when the style context already has them. Before
+    the widget is realized those lookups miss, and the tags still carry
+    weight and family so the structure is visible either way.
+
+    Args:
+        textview: Read-only view that will show the spans.
+
+    Returns:
+        Map of tag name to the tag that was added.
+
+    @tags: #scope/widget #scope/file-ops #action/render #type/helper
+    """
+    context = textview.get_style_context()
+    foreground = _lookup_theme_color(context, "theme_fg_color")
+    muted = _lookup_theme_color(context, "theme_selected_bg_color")
+    table = textview.get_buffer().get_tag_table()
+    tags = {}
+
+    def add(name: str, **props) -> None:
+        """Create one named text tag and register it on the buffer table.
+
+        @tags: #scope/widget #action/render #type/helper
+        """
+        tag = Gtk.TextTag.new(name)
+        for key, value in props.items():
+            tag.set_property(key.replace("_", "-"), value)
+        if foreground is not None and "foreground_rgba" not in props and "foreground-rgba" not in props:
+            tag.set_property("foreground-rgba", foreground)
+        table.add(tag)
+        tags[name] = tag
+
+    add("h1", weight=Pango.Weight.BOLD, scale=1.6)
+    add("h2", weight=Pango.Weight.BOLD, scale=1.3)
+    add("h3", weight=Pango.Weight.BOLD, scale=1.15)
+    add("bold", weight=Pango.Weight.BOLD)
+    add("italic", style=Pango.Style.ITALIC)
+    add("code", family="monospace")
+    codeblock = {"family": "monospace"}
+    if muted is not None:
+        wash = Gdk.RGBA()
+        wash.red = muted.red
+        wash.green = muted.green
+        wash.blue = muted.blue
+        wash.alpha = 0.18
+        codeblock["paragraph_background_rgba"] = wash
+    add("codeblock", **codeblock)
+    add("quote", style=Pango.Style.ITALIC, left_margin=12)
+    add("list")
+    add("link", underline=Pango.Underline.SINGLE)
+    return tags
 
 def install_theme() -> None:
     """Apply :func:`build_css` to the default screen.

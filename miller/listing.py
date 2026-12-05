@@ -26,9 +26,18 @@ _PREVIEW_LINE_LIMIT = 20
 # type. Image is decided before text so those bytes are never shown as text.
 _IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp", ".svg", ".gif"})
 _TEXT_SUFFIXES = frozenset({
-    ".txt", ".md", ".py", ".json", ".css", ".js", ".ts",
+    ".txt", ".py", ".json", ".css", ".js", ".ts",
     ".sh", ".xml", ".yml", ".yaml", ".ini", ".toml",
 })
+# Markdown is its own kind so the pane can style it. A ``.md`` file must
+# not fall through into the plain-text suffix set above.
+# Suffix and MIME sets for rich preview kinds (markdown, PDF, media).
+# @tags: #type/constant #scope/file-ops #scope/widget
+_MARKDOWN_SUFFIXES = frozenset({".md", ".markdown", ".mdown"})
+_MARKDOWN_CONTENT_TYPES = frozenset({"text/markdown", "text/x-markdown"})
+_PDF_SUFFIXES = frozenset({".pdf"})
+_VIDEO_SUFFIXES = frozenset({".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v"})
+_AUDIO_SUFFIXES = frozenset({".mp3", ".ogg", ".oga", ".wav", ".flac", ".m4a", ".opus", ".aac"})
 _TEXT_CONTENT_TYPES = frozenset({
     "application/json",
     "application/xml",
@@ -316,16 +325,20 @@ def _load_was_cancelled(error: Optional[GLib.Error], cancellable) -> bool:
     )
 
 
-def get_file_metadata(path: str) -> dict:
+def get_file_metadata(path: str, read_text: bool = True) -> dict:
     """Describe one file for the preview column.
 
-    ``preview_kind`` is ``image``, ``text``, or ``icon``. Text previews are
-    the first ``_PREVIEW_BYTE_LIMIT`` bytes, cut at ``_PREVIEW_LINE_LIMIT``
-    lines. Image and icon previews leave ``preview_text`` empty so the UI
-    does not render file bytes as characters.
+    ``preview_kind`` is ``image``, ``markdown``, ``pdf``, ``video``,
+    ``audio``, ``text``, or ``icon``. When ``read_text`` is true, text and
+    markdown previews include the first ``_PREVIEW_BYTE_LIMIT`` bytes, cut
+    at ``_PREVIEW_LINE_LIMIT`` lines. The preview pane passes false and
+    reads the body off the UI thread; the keys stay the same either way.
+    Other kinds leave ``preview_text`` empty so the UI does not render
+    file bytes as characters.
 
     Args:
         path: Local file or directory. ``~`` is expanded.
+        read_text: When false, skip opening the file for ``preview_text``.
 
     Returns:
         A dict whose keys are exactly ``name``, ``path``, ``uri``,
@@ -336,7 +349,7 @@ def get_file_metadata(path: str) -> dict:
         has no birth time. ``is_dir`` is a real bool so the dict stays
         JSON-serializable.
 
-    @tags: #scope/file-ops #action/read #scope/widget
+    @tags: #scope/file-ops #action/read #scope/widget #type/helper #side-effect/filesystem
     """
     abs_path = os.path.abspath(os.path.expanduser(path))
     gfile = Gio.File.new_for_path(abs_path)
@@ -345,8 +358,9 @@ def get_file_metadata(path: str) -> dict:
     is_dir = info.get_file_type() == Gio.FileType.DIRECTORY
     content_type = _content_type(info, abs_path)
     kind = _preview_kind(name, content_type)
-    # Directories match neither image nor text; don't open() them as files.
-    if kind == "text" and not is_dir:
+    # Directories are not opened as files. Callers that draw the body
+    # themselves pass read_text=False so this stays a metadata query.
+    if read_text and kind in ("text", "markdown") and not is_dir:
         preview_text = _read_preview_text(abs_path)
     else:
         preview_text = ""
@@ -604,16 +618,27 @@ def _icon_name(is_dir: bool, content_type: str) -> str:
 
 
 def _preview_kind(name: str, content_type: str) -> str:
-    """Classify preview rendering as image, text, or icon.
+    """Classify preview rendering.
 
-    @tags: #scope/file-ops #action/read #scope/widget
+    Image wins over every other sniff so a picture is never shown as text.
+    Markdown, PDF, video, and audio are decided before the generic text
+    bucket: ``text/plain`` plus a ``.md`` suffix is still markdown, and a
+    generic sniff plus ``.pdf`` is still a PDF.
+
+    @tags: #scope/file-ops #action/read #scope/widget #type/helper #side-effect/pure-function
     """
     suffix = os.path.splitext(name)[1].casefold()
     ctype = (content_type or "").casefold()
-    # Image first: an ``image/*`` type or a known picture suffix must not
-    # fall through into the text preview.
     if ctype.startswith("image/") or suffix in _IMAGE_SUFFIXES:
         return "image"
+    if suffix in _MARKDOWN_SUFFIXES or ctype in _MARKDOWN_CONTENT_TYPES:
+        return "markdown"
+    if suffix in _PDF_SUFFIXES or ctype == "application/pdf":
+        return "pdf"
+    if ctype.startswith("video/") or suffix in _VIDEO_SUFFIXES:
+        return "video"
+    if ctype.startswith("audio/") or suffix in _AUDIO_SUFFIXES:
+        return "audio"
     # text/* plus structured types Gio does not mark as text, plus suffixes
     # we still want readable when the sniff comes back generic.
     if ctype.startswith("text/") or ctype in _TEXT_CONTENT_TYPES or suffix in _TEXT_SUFFIXES:
@@ -624,7 +649,7 @@ def _preview_kind(name: str, content_type: str) -> str:
 def _read_preview_text(path: str) -> str:
     """Read a bounded UTF-8 text snippet for the preview pane.
 
-    @tags: #scope/file-ops #action/read #scope/widget
+    @tags: #scope/file-ops #action/read #scope/widget #type/helper #side-effect/filesystem
     """
     try:
         with open(path, "rb") as handle:

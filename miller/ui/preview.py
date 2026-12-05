@@ -3,16 +3,26 @@
 Sits at the trailing edge of the column strip, outside the directory chain.
 The pane stretches to the leftover width; the summary itself stays in a
 fixed-width box so the title and metadata start at the same x no matter
-how wide the window is. ``update_file`` rebuilds that box from
-``get_file_metadata``.
+how wide the window is.
+
+``update_file`` paints the icon, heading, and metadata immediately.
+Text, Markdown, and the first PDF page replace that icon from a worker
+thread. A generation token drops a result that belongs to a file the
+user has already left. Video and audio open a paused pipeline on select
+so the poster or first frame and the timeline are ready; nothing plays
+until Play.
 
 GTK 3 only. Theme colors come from ``miller.theme``. A full-color icon's
 tile tint is computed per icon, so it is not a stylesheet token.
+Poppler and GStreamer are optional. When they are missing the icon stays.
 """
 
 from __future__ import annotations
 
+import io
 import math
+import os
+import threading
 from typing import Optional
 
 import cairo
@@ -35,6 +45,20 @@ from miller.config import (
 )
 from miller.data import format_size, get_file_metadata
 from miller.i18n import _, ngettext
+from miller.listing import _PREVIEW_LINE_LIMIT
+from miller.markdown_blocks import parse_markdown
+from miller import preview_support
+from miller.theme import apply_markdown_tags
+
+# The metadata helper still uses a short snippet. The pane reads more,
+# off the UI thread, and still stops at the same line cap.
+# @tags: #type/constant #scope/file-ops
+TEXT_BYTE_LIMIT = 1024 * 1024
+# @tags: #type/constant #scope/file-ops
+MARKDOWN_BYTE_LIMIT = 2 * 1024 * 1024
+# Pages above this size are left as the icon. Rendering them stalls the worker.
+# @tags: #type/constant #scope/file-ops
+PDF_BYTE_LIMIT = 200 * 1024 * 1024
 
 # Below this alpha-weighted saturation the icon is a grey glyph. A tint
 # sampled from it would be mud, so the tile uses the theme accent instead.
@@ -237,17 +261,322 @@ def _metadata_row(caption: str, value: str, path: bool) -> Gtk.Box:
     return row
 
 
+def load_text_preview(path: str) -> Optional[str]:
+    """Read a text preview off the UI thread.
+
+    Stops at ``TEXT_BYTE_LIMIT`` and at ``_PREVIEW_LINE_LIMIT`` lines.
+    ``None`` means the file could not be opened; the pane keeps the icon.
+    An empty file returns an empty string so the text frame still appears.
+
+    Args:
+        path: Local file path.
+
+    @tags: #scope/file-ops #action/read #type/helper #side-effect/filesystem
+    """
+    try:
+        with open(path, "rb") as handle:
+            raw = handle.read(TEXT_BYTE_LIMIT)
+    except OSError:
+        return None
+    text = raw.decode("utf-8", errors="replace")
+    return "".join(text.splitlines(keepends=True)[:_PREVIEW_LINE_LIMIT])
+
+
+def load_markdown_preview(path: str) -> Optional[list]:
+    """Read and parse a Markdown file, capped at ``MARKDOWN_BYTE_LIMIT``.
+
+    Args:
+        path: Local file path.
+
+    Returns:
+        Spans from ``parse_markdown``, or None when the file cannot be read.
+
+    @tags: #scope/file-ops #action/read #type/helper #side-effect/filesystem
+    """
+    try:
+        with open(path, "rb") as handle:
+            raw = handle.read(MARKDOWN_BYTE_LIMIT)
+    except OSError:
+        return None
+    return parse_markdown(raw.decode("utf-8", errors="replace"))
+
+
+def load_pdf_preview(path: str, page: int, fit_width: int) -> Optional[dict]:
+    """Render one PDF page to PNG bytes.
+
+    Files larger than ``PDF_BYTE_LIMIT`` are skipped. The pixbuf is built
+    on the main thread from ``png`` so Poppler and Cairo stay off GTK.
+    ``page`` is clamped to the document.
+
+    Args:
+        path: Local PDF path.
+        page: Zero-based page index.
+        fit_width: Target width in pixels.
+
+    Returns:
+        ``png``, ``page``, and ``pages``, or None when the page cannot
+        be drawn.
+
+    @tags: #scope/file-ops #scope/widget #action/read #action/render #type/helper #format/int #side-effect/filesystem #complexity/high
+    """
+    try:
+        if os.path.getsize(path) > PDF_BYTE_LIMIT:
+            return None
+    except OSError:
+        return None
+    try:
+        gi.require_version("Poppler", "0.18")
+        from gi.repository import Poppler
+    except (ValueError, ImportError) as error:
+        print(f"[miller] Poppler unavailable for PDF preview: {error}")
+        return None
+    try:
+        uri = GLib.filename_to_uri(os.path.abspath(path), None)
+        document = Poppler.Document.new_from_file(uri, None)
+        count = document.get_n_pages()
+        if count <= 0:
+            return None
+        index = max(0, min(int(page), count - 1))
+        pdf_page = document.get_page(index)
+        width, height = pdf_page.get_size()
+        if width <= 0 or height <= 0:
+            return None
+        scale = float(fit_width) / float(width) if fit_width else 1.0
+        pixel_w = max(1, int(width * scale))
+        pixel_h = max(1, int(height * scale))
+        surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, pixel_w, pixel_h)
+        context = cairo.Context(surface)
+        # Blank PDF paper is transparent. Without a white fill, black
+        # text disappears on a dark theme and the page looks empty.
+        context.set_source_rgb(1.0, 1.0, 1.0)
+        context.paint()
+        context.scale(scale, scale)
+        pdf_page.render(context)
+        return {
+            "png": _surface_png(surface),
+            "page": index,
+            "pages": count,
+        }
+    except Exception as error:
+        print(f"[miller] Failed to render PDF {path}: {error}")
+        return None
+
+
+def _surface_png(surface: cairo.ImageSurface) -> bytes:
+    """Encode a Cairo surface as PNG bytes.
+
+    @tags: #scope/widget #action/render #type/helper
+    """
+    buffer = io.BytesIO()
+    surface.write_to_png(buffer)
+    return buffer.getvalue()
+
+
+def _pixbuf_from_png(data: bytes) -> GdkPixbuf.Pixbuf:
+    """Build a pixbuf from PNG bytes on the main thread.
+
+    @tags: #scope/widget #action/render #type/helper
+    """
+    loader = GdkPixbuf.PixbufLoader.new_with_type("png")
+    loader.write(data)
+    loader.close()
+    pixbuf = loader.get_pixbuf()
+    if pixbuf is None:
+        raise RuntimeError("png pixbuf")
+    return _round_pixbuf(pixbuf, IMAGE_CORNER_RADIUS)
+
+
+def _format_clock(nanoseconds: int) -> str:
+    """Format a GStreamer time as ``m:ss``.
+
+    @tags: #scope/widget #action/render #type/helper #side-effect/pure-function
+    """
+    seconds = max(0, int(nanoseconds // 1_000_000_000))
+    return f"{seconds // 60}:{seconds % 60:02d}"
+
+
+class Playback:
+    """One playbin pipeline and the widget it draws into, if any.
+
+    ``stop`` returns the pipeline to NULL and drops the bus watch.
+    Changing the selection always calls it, so a clip cannot keep
+    playing behind the next file's icon.
+
+    @tags: #scope/widget #scope/file-ops #type/widget
+    """
+
+    def __init__(self, pipeline, bus, widget) -> None:
+        """Hold the pipeline pieces the pane starts and stops.
+
+        @tags: #lifecycle/init #scope/widget #scope/file-ops
+        """
+        self.pipeline = pipeline
+        self.bus = bus
+        self.widget = widget
+
+    def play(self) -> None:
+        """Set the pipeline to PLAYING.
+
+        @tags: #scope/widget #action/render #scope/file-ops
+        """
+        from gi.repository import Gst
+
+        self.pipeline.set_state(Gst.State.PLAYING)
+
+    def pause(self) -> None:
+        """Set the pipeline to PAUSED.
+
+        @tags: #scope/widget #action/render #scope/file-ops
+        """
+        from gi.repository import Gst
+
+        self.pipeline.set_state(Gst.State.PAUSED)
+
+    def stop(self) -> None:
+        """Tear the pipeline down so the device is released.
+
+        @tags: #scope/widget #action/clear #lifecycle/destroy #scope/file-ops
+        """
+        bus = self.bus
+        self.bus = None
+        if bus is not None:
+            try:
+                bus.remove_signal_watch()
+            except Exception:
+                pass
+        try:
+            from gi.repository import Gst
+
+            self.pipeline.set_state(Gst.State.NULL)
+        except Exception:
+            pass
+
+    def query_times(self) -> tuple[int, int]:
+        """Return position and duration in nanoseconds.
+
+        A pipeline that does not know its duration yet returns zeros.
+        The scale stays put until a real duration arrives.
+
+        @tags: #scope/widget #action/read #scope/file-ops
+        """
+        from gi.repository import Gst
+
+        ok_position, position = self.pipeline.query_position(Gst.Format.TIME)
+        ok_duration, duration = self.pipeline.query_duration(Gst.Format.TIME)
+        return (
+            int(position) if ok_position and position else 0,
+            int(duration) if ok_duration and duration else 0,
+        )
+
+    def seek(self, fraction: float) -> None:
+        """Seek to ``fraction`` of the duration, from 0 to 1.
+
+        @tags: #scope/widget #action/bind #scope/file-ops
+        """
+        _position, duration = self.query_times()
+        if duration <= 0:
+            return
+        from gi.repository import Gst
+
+        target = int(duration * min(1.0, max(0.0, float(fraction))))
+        self.pipeline.seek_simple(
+            Gst.Format.TIME,
+            Gst.SeekFlags.FLUSH | Gst.SeekFlags.KEY_UNIT,
+            target,
+        )
+
+
+
+def video_thumbnail_path(path: str) -> Optional[str]:
+    """Return a cached Nemo/GIO thumbnail path for ``path``, or None.
+
+    Prefers the largest available valid thumbnail. Does not generate one.
+    A missing or failed thumbnail leaves the caller on the paused first
+    frame from ``gtksink``.
+
+    @tags: #scope/file-ops #scope/widget #action/read #type/helper #side-effect/filesystem
+    """
+    attributes = (
+        (Gio.FILE_ATTRIBUTE_THUMBNAIL_PATH_XXLARGE, Gio.FILE_ATTRIBUTE_THUMBNAIL_IS_VALID_XXLARGE),
+        (Gio.FILE_ATTRIBUTE_THUMBNAIL_PATH_XLARGE, Gio.FILE_ATTRIBUTE_THUMBNAIL_IS_VALID_XLARGE),
+        (Gio.FILE_ATTRIBUTE_THUMBNAIL_PATH_LARGE, Gio.FILE_ATTRIBUTE_THUMBNAIL_IS_VALID_LARGE),
+        (Gio.FILE_ATTRIBUTE_THUMBNAIL_PATH, Gio.FILE_ATTRIBUTE_THUMBNAIL_IS_VALID),
+    )
+    names = ",".join(attr for pair in attributes for attr in pair)
+    try:
+        info = Gio.File.new_for_path(path).query_info(
+            names,
+            Gio.FileQueryInfoFlags.NONE,
+            None,
+        )
+    except Exception:
+        return None
+    for path_attr, valid_attr in attributes:
+        try:
+            if not info.get_attribute_boolean(valid_attr):
+                continue
+        except Exception:
+            continue
+        try:
+            thumb = info.get_attribute_as_string(path_attr)
+        except Exception:
+            thumb = None
+        if thumb and os.path.isfile(thumb):
+            return thumb
+    return None
+
+
+def open_playback(path: str, kind: str) -> Optional[Playback]:
+    """Build a playbin for ``path``. The pane calls this on select, paused.
+
+    Video embeds ``gtksink``. Audio uses playbin's own sink and the pane
+    draws the scale. ``None`` means the pipeline could not be built; the
+    pane falls back to the icon.
+
+    Args:
+        path: Local media path.
+        kind: ``video`` or ``audio``.
+
+    @tags: #scope/file-ops #scope/widget #action/render #action/bind #type/helper #lifecycle/init #complexity/high
+    """
+    try:
+        gi.require_version("Gst", "1.0")
+        from gi.repository import Gst
+
+        if not Gst.is_initialized():
+            Gst.init(None)
+        pipeline = Gst.ElementFactory.make("playbin", "miller-player")
+        if pipeline is None:
+            print("[miller] GStreamer playbin is unavailable for media preview")
+            return None
+        pipeline.set_property("uri", GLib.filename_to_uri(os.path.abspath(path), None))
+        widget = None
+        if kind == "video":
+            sink = Gst.ElementFactory.make("gtksink", "miller-video")
+            if sink is None:
+                print("[miller] gtksink is unavailable for video preview")
+                return None
+            pipeline.set_property("video-sink", sink)
+            widget = sink.get_property("widget")
+        bus = pipeline.get_bus()
+        bus.add_signal_watch()
+        return Playback(pipeline, bus, widget)
+    except Exception as error:
+        print(f"[miller] Failed to open playback for {path}: {error}")
+        return None
+
+
 class PreviewPane(Gtk.Box):
     """Summary of the file selected in the focused column.
 
-    ``preview_kind`` mirrors the metadata kind (``image``, ``text``,
-    ``icon``) and is an empty string when nothing is selected. The kind
-    stays on the metadata value even if the pixbuf loader fails and we
-    fall back to an icon, so the caller can tell a broken image from a
-    generic file.
+    ``preview_kind`` mirrors the metadata kind and is an empty string
+    when nothing is selected. The kind stays on that value when a loader
+    fails or a library is missing and the icon stands in, so the caller
+    can tell a PDF from a generic file.
 
     Attributes:
-        preview_kind: ``image``, ``text``, ``icon``, or ``""``.
+        preview_kind: ``image``, ``markdown``, ``pdf``, ``video``,
+            ``audio``, ``text``, ``icon``, or ``""``.
 
     @tags: #scope/widget #type/widget #scope/file-ops
     """
@@ -266,6 +595,19 @@ class PreviewPane(Gtk.Box):
         self.preview_kind = ""
         self._title = ""
         self._path: Optional[str] = None
+        self._generation = 0
+        self._body: Optional[Gtk.Box] = None
+        self._meta: Optional[dict] = None
+        self._playback: Optional[Playback] = None
+        self._tick = 0
+        self._pdf_page = 0
+        self._playing = False
+        self._scale = None
+        self._elapsed = None
+        self._seeking = False
+        self._play_button = None
+        self._video_stack = None
+        self._media_kind = ""
 
         self._content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         self._content.get_style_context().add_class("mc-preview-content")
@@ -286,10 +628,13 @@ class PreviewPane(Gtk.Box):
     def update_file(self, path: Optional[str]) -> None:
         """Show ``path``, or the empty state when ``path`` is None.
 
-        Images are scaled to fit ``IMAGE_FIT_WIDTH`` by
-        ``IMAGE_FIT_HEIGHT``. A loader failure still leaves
-        ``preview_kind`` as ``image`` and draws the themed icon instead,
-        so a corrupt photo is not presented as a generic file.
+        The icon, heading, and metadata are packed before this returns.
+        Text, Markdown, and PDF replace the icon later. Video and audio
+        open a paused pipeline here so the poster or first frame and the
+        timeline are ready. Images are scaled to fit ``IMAGE_FIT_WIDTH``
+        by ``IMAGE_FIT_HEIGHT`` on this thread, same as before. A loader
+        failure still leaves ``preview_kind`` as the file's kind and draws
+        the themed icon instead.
 
         Args:
             path: Local file path, or None to clear the pane.
@@ -305,11 +650,15 @@ class PreviewPane(Gtk.Box):
             self.show_all()
             return
 
-        meta = get_file_metadata(path)
+        # read_text stays false: the body is loaded off this thread.
+        meta = get_file_metadata(path, read_text=False)
+        self._meta = meta
         self._path = meta["path"]
         self._title = meta["name"] or ""
         self.preview_kind = meta["preview_kind"] or ""
-        self._pack_kind(meta)
+        self._body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self._content.pack_start(self._body, False, False, 0)
+        self._pack_initial_body(meta)
         self._pack_heading(meta)
         pack_metadata_rows(self._content, meta, fields=_PREVIEW_METADATA_FIELDS)
         self.show_all()
@@ -345,10 +694,25 @@ class PreviewPane(Gtk.Box):
         self.show_all()
 
     def _clear(self) -> None:
-        """_clear.
+        """Drop the current summary and invalidate in-flight loads.
+
+        The generation bump is what makes a late worker result harmless.
+        Playback is stopped first so a clip cannot outlive the widget
+        that was showing it.
 
         @tags: #scope/widget #action/clear
         """
+        self._generation += 1
+        self._stop_playback()
+        self._body = None
+        self._meta = None
+        self._scale = None
+        self._elapsed = None
+        self._pdf_page = 0
+        self._seeking = False
+        self._play_button = None
+        self._video_stack = None
+        self._media_kind = ""
         for child in list(self._content.get_children()):
             self._content.remove(child)
             child.destroy()
@@ -366,19 +730,466 @@ class PreviewPane(Gtk.Box):
         empty.set_max_width_chars(28)
         self._content.pack_start(empty, False, False, 0)
 
-    def _pack_kind(self, meta: dict) -> None:
-        """_pack_kind.
+    def _visible_kind(self, kind: str) -> str:
+        """Downgrade a kind to ``icon`` when its library is missing.
+
+        The stored ``preview_kind`` stays the classified kind. Only the
+        widget changes, so a PDF without Poppler still looks like today's
+        icon preview.
+
+        @tags: #scope/widget #scope/file-ops #action/read #type/helper
+        """
+        if kind == "pdf" and not preview_support.has_poppler():
+            return "icon"
+        if kind in ("video", "audio") and not preview_support.has_gst_playback():
+            return "icon"
+        return kind
+
+    def _pack_initial_body(self, meta: dict) -> None:
+        """Pack the widget the user sees before any worker finishes.
 
         @tags: #scope/widget #action/render #scope/file-ops
         """
-        kind = self.preview_kind
+        kind = self._visible_kind(self.preview_kind)
         if kind == "image":
-            self._content.pack_start(self._image_widget(meta), False, False, 0)
+            self._body.pack_start(self._image_widget(meta), False, False, 0)
             return
-        if kind == "text":
-            self._content.pack_start(self._text_widget(meta.get("preview_text") or ""), False, False, 0)
+        if kind in ("text", "markdown", "pdf"):
+            self._body.pack_start(self._icon_widget(meta), False, False, 0)
+            self._start_rich_load(self._generation, kind, self._path, 0)
             return
-        self._content.pack_start(self._icon_widget(meta), False, False, 0)
+        if kind in ("video", "audio"):
+            widget = self._prepare_media(kind)
+            self._body.pack_start(widget, False, False, 0)
+            return
+        self._body.pack_start(self._icon_widget(meta), False, False, 0)
+
+    def _replace_body(self, widget: Gtk.Widget) -> None:
+        """Swap the preview body without touching the heading or metadata.
+
+        The new child is not allowed to take keyboard focus. The swap runs
+        on idle, after a column or a location entry already owns the key
+        focus, and a selectable label would otherwise accept the next key.
+
+        @tags: #scope/widget #action/render #action/clear
+        """
+        if self._body is None:
+            return
+        for child in list(self._body.get_children()):
+            self._body.remove(child)
+            child.destroy()
+        widget.set_can_focus(False)
+        self._body.pack_start(widget, False, False, 0)
+        self._body.show_all()
+
+    def _show_icon_body(self) -> None:
+        """Put the themed icon back in the body slot.
+
+        @tags: #scope/widget #action/render #scope/file-ops
+        """
+        if self._meta is None:
+            return
+        self._replace_body(self._icon_widget(self._meta))
+
+    def _start_rich_load(self, token: int, kind: str, path: str, page: int) -> None:
+        """Read ``kind`` on a worker and apply it only if ``token`` is current.
+
+        @tags: #scope/file-ops #action/read #scope/widget #complexity/high
+        """
+
+        def work() -> None:
+            """Load rich preview bytes off the GTK thread.
+
+            @tags: #scope/file-ops #action/read #scope/widget #complexity/high
+            """
+            payload = None
+            try:
+                if kind == "text":
+                    payload = ("text", load_text_preview(path))
+                elif kind == "markdown":
+                    payload = ("markdown", load_markdown_preview(path))
+                elif kind == "pdf":
+                    payload = ("pdf", load_pdf_preview(path, page, IMAGE_FIT_WIDTH))
+            except Exception:
+                payload = None
+            GLib.idle_add(self._apply_rich_load, token, payload)
+
+        threading.Thread(target=work, name="miller-preview", daemon=True).start()
+
+    def _apply_rich_load(self, token: int, payload) -> bool:
+        """Install a worker result, or drop it when the selection moved.
+
+        @tags: #scope/widget #action/render #scope/file-ops #complexity/high
+        """
+        try:
+            if token != self._generation or self._body is None or not payload:
+                return False
+            kind, data = payload
+            if data is None:
+                return False
+            if kind == "text":
+                self._replace_body(self._text_widget(data))
+            elif kind == "markdown":
+                self._replace_body(self._markdown_widget(data))
+            elif kind == "pdf":
+                self._pdf_page = int(data["page"])
+                self._replace_body(self._pdf_widget(data))
+        except Exception:
+            return False
+        return False
+
+    def _markdown_widget(self, spans: list) -> Gtk.Widget:
+        """Build a read-only text view from parser spans.
+
+        @tags: #scope/widget #action/render #scope/file-ops
+        """
+        frame = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        frame.get_style_context().add_class("mc-preview-markdown")
+        view = Gtk.TextView()
+        view.set_editable(False)
+        view.set_cursor_visible(False)
+        view.set_can_focus(False)
+        view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        view.set_hexpand(True)
+        tags = apply_markdown_tags(view)
+        buffer = view.get_buffer()
+        for text, tag in spans:
+            if tag and tag in tags:
+                buffer.insert_with_tags(buffer.get_end_iter(), text, tags[tag])
+            else:
+                buffer.insert(buffer.get_end_iter(), text)
+        frame.pack_start(view, False, False, 0)
+        return frame
+
+    def _pdf_widget(self, data: dict) -> Gtk.Widget:
+        """Show one rendered page plus the controls that ask for another.
+
+        @tags: #scope/widget #action/render #scope/file-ops
+        """
+        frame = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        frame.get_style_context().add_class("mc-preview-image")
+        frame.set_halign(Gtk.Align.CENTER)
+        image = Gtk.Image()
+        image.set_halign(Gtk.Align.CENTER)
+        try:
+            image.set_from_pixbuf(_pixbuf_from_png(data["png"]))
+        except Exception as error:
+            print(f"[miller] Failed to show PDF page image: {error}")
+            image.set_from_icon_name("application-pdf-symbolic", Gtk.IconSize.DIALOG)
+            image.set_pixel_size(LARGE_ICON)
+        frame.pack_start(image, False, False, 0)
+        page = int(data["page"]) + 1
+        pages = int(data["pages"])
+        label = Gtk.Label(label=_("Page %d of %d") % (page, pages))
+        label.get_style_context().add_class("mc-preview-subtitle")
+        label.set_halign(Gtk.Align.CENTER)
+        frame.pack_start(label, False, False, 0)
+        controls = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        controls.set_halign(Gtk.Align.CENTER)
+        previous = Gtk.Button(label=_("Previous"))
+        previous.set_sensitive(int(data["page"]) > 0)
+        previous.connect("clicked", self._on_pdf_step, -1)
+        nxt = Gtk.Button(label=_("Next"))
+        nxt.set_sensitive(int(data["page"]) + 1 < pages)
+        nxt.connect("clicked", self._on_pdf_step, 1)
+        controls.pack_start(previous, False, False, 0)
+        controls.pack_start(nxt, False, False, 0)
+        frame.pack_start(controls, False, False, 0)
+        return frame
+
+    def _on_pdf_step(self, _button: Gtk.Button, delta: int) -> None:
+        """Load the neighboring page without rebuilding the metadata block.
+
+        @tags: #scope/widget #action/bind #scope/file-ops
+        """
+        if not self._path:
+            return
+        self._generation += 1
+        self._start_rich_load(self._generation, "pdf", self._path, self._pdf_page + delta)
+
+    def _prepare_media(self, kind: str) -> Gtk.Widget:
+        """Open a paused pipeline and build the player chrome.
+
+        Nothing plays until the user presses Play. A missing pipeline
+        falls back to the themed icon while the metadata stays put.
+
+        @tags: #scope/widget #action/render #action/bind #scope/file-ops #lifecycle/init #complexity/high
+        """
+        self._media_kind = kind
+        if not self._path:
+            return self._icon_widget(self._meta) if self._meta else Gtk.Box()
+        playback = open_playback(self._path, kind)
+        if playback is None:
+            return self._icon_widget(self._meta) if self._meta else Gtk.Box()
+        self._playback = playback
+        if playback.bus is not None:
+            playback.bus.connect("message", self._on_bus_message)
+        playback.pause()
+        return self._media_widget(kind, playback)
+
+    def _media_widget(self, kind: str, playback: Playback) -> Gtk.Widget:
+        """Poster or first frame, then the shared play/scale/clock row.
+
+        @tags: #scope/widget #action/render #action/read #scope/file-ops #type/widget
+        """
+        frame = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        frame.get_style_context().add_class("mc-preview-media")
+        frame.set_halign(Gtk.Align.CENTER)
+        if kind == "video":
+            stack = Gtk.Stack()
+            stack.set_transition_type(Gtk.StackTransitionType.NONE)
+            stack.set_homogeneous(True)
+            self._video_stack = stack
+            thumb = video_thumbnail_path(self._path) if self._path else None
+            poster = self._poster_widget(thumb)
+            video = playback.widget
+            if video is None:
+                video = Gtk.Box()
+            video.set_size_request(IMAGE_FIT_WIDTH, IMAGE_FIT_HEIGHT)
+            # Stack only switches to a child that is already visible.
+            poster.show_all()
+            video.show_all()
+            stack.add_named(poster, "poster")
+            stack.add_named(video, "video")
+            stack.set_visible_child_name("poster" if thumb else "video")
+            frame.pack_start(stack, False, False, 0)
+        frame.pack_start(self._media_controls(), False, False, 0)
+        return frame
+
+    def _poster_widget(self, thumb_path: Optional[str]) -> Gtk.Widget:
+        """Show a cached thumbnail, or an empty box when none exists.
+
+        @tags: #scope/widget #action/render #action/read #scope/file-ops #side-effect/filesystem
+        """
+        frame = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        frame.get_style_context().add_class("mc-preview-image")
+        frame.set_halign(Gtk.Align.CENTER)
+        image = Gtk.Image()
+        image.set_halign(Gtk.Align.CENTER)
+        if thumb_path:
+            try:
+                pixbuf = GdkPixbuf.Pixbuf.new_from_file_at_size(
+                    thumb_path,
+                    IMAGE_FIT_WIDTH,
+                    IMAGE_FIT_HEIGHT,
+                )
+                if pixbuf is not None:
+                    image.set_from_pixbuf(_round_pixbuf(pixbuf, IMAGE_CORNER_RADIUS))
+            except Exception as error:
+                print(f"[miller] Failed to load video thumbnail: {error}")
+        frame.pack_start(image, False, False, 0)
+        frame.set_size_request(IMAGE_FIT_WIDTH, IMAGE_FIT_HEIGHT)
+        return frame
+
+    def _media_controls(self) -> Gtk.Widget:
+        """Circular play/pause, seek scale, and elapsed clock.
+
+        @tags: #scope/widget #action/render #action/bind #scope/file-ops #type/widget
+        """
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        row.set_halign(Gtk.Align.FILL)
+        row.set_size_request(IMAGE_FIT_WIDTH, -1)
+        button = Gtk.Button()
+        button.get_style_context().add_class("circular")
+        button.get_style_context().add_class("mc-preview-play")
+        button.set_valign(Gtk.Align.CENTER)
+        button.connect("clicked", self._on_play_clicked)
+        self._play_button = button
+        self._set_play_icon(False)
+        row.pack_start(button, False, False, 0)
+        self._scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 1, 0.01)
+        self._scale.set_draw_value(False)
+        self._scale.set_hexpand(True)
+        self._scale.connect("button-press-event", self._on_seek_press)
+        self._scale.connect("button-release-event", self._on_seek_release)
+        self._scale.connect("change-value", self._on_seek)
+        row.pack_start(self._scale, True, True, 0)
+        self._elapsed = Gtk.Label(label="0:00 / 0:00")
+        self._elapsed.set_halign(Gtk.Align.END)
+        self._elapsed.set_valign(Gtk.Align.CENTER)
+        row.pack_start(self._elapsed, False, False, 0)
+        return row
+
+    def _set_play_icon(self, playing: bool) -> None:
+        """Swap the play button between start and pause glyphs.
+
+        @tags: #scope/widget #action/render #action/toggle #subject/i18n
+        """
+        button = self._play_button
+        if button is None:
+            return
+        name = "media-playback-pause-symbolic" if playing else "media-playback-start-symbolic"
+        image = Gtk.Image.new_from_icon_name(name, Gtk.IconSize.BUTTON)
+        button.set_image(image)
+        button.set_always_show_image(True)
+        button.set_tooltip_text(_("Pause") if playing else _("Play"))
+
+    def _show_video_surface(self) -> None:
+        """Reveal the gtksink once playback or seeking needs the real frame.
+
+        @tags: #scope/widget #action/render #action/toggle
+        """
+        stack = self._video_stack
+        if stack is not None:
+            stack.set_visible_child_name("video")
+
+    def _on_seek_press(self, _scale, _event) -> bool:
+        """Remember that the user is dragging so the tick does not fight them.
+
+        @tags: #scope/widget #action/bind
+        """
+        self._seeking = True
+        return False
+
+    def _on_seek_release(self, _scale, _event) -> bool:
+        """Allow the tick to move the scale again.
+
+        @tags: #scope/widget #action/bind
+        """
+        self._seeking = False
+        return False
+
+    def _on_seek(self, _scale, _scroll, value: float) -> bool:
+        """Seek the preloaded pipeline. Switches video off the poster.
+
+        @tags: #scope/widget #action/bind #scope/file-ops
+        """
+        playback = self._playback
+        seek = getattr(playback, "seek", None) if playback is not None else None
+        if seek is not None:
+            if self._media_kind == "video":
+                self._show_video_surface()
+            seek(float(value))
+            self._refresh_clock()
+        return False
+
+    def _on_play_clicked(self, _button: Gtk.Button) -> None:
+        """Toggle play and pause on the pipeline opened at select time.
+
+        @tags: #scope/widget #action/bind #action/toggle #scope/file-ops
+        """
+        playback = self._playback
+        if playback is None:
+            return
+        if self._playing:
+            pause = getattr(playback, "pause", None)
+            if pause is not None:
+                pause()
+            self._playing = False
+            self._set_play_icon(False)
+            if self._tick:
+                GLib.source_remove(self._tick)
+                self._tick = 0
+            return
+        if self._media_kind == "video":
+            self._show_video_surface()
+        play = getattr(playback, "play", None)
+        if play is not None:
+            play()
+        self._playing = True
+        self._set_play_icon(True)
+        if self._tick:
+            GLib.source_remove(self._tick)
+        self._tick = GLib.timeout_add(200, self._on_playback_tick)
+
+    def _refresh_clock(self) -> None:
+        """Update the elapsed label and scale from the current pipeline times.
+
+        @tags: #scope/widget #action/render #action/read #scope/file-ops
+        """
+        playback = self._playback
+        if playback is None or self._elapsed is None:
+            return
+        query = getattr(playback, "query_times", None)
+        if query is None:
+            return
+        try:
+            position, duration = query()
+        except Exception:
+            return
+        if duration > 0:
+            self._elapsed.set_text(f"{_format_clock(position)} / {_format_clock(duration)}")
+            if self._scale is not None and not self._seeking:
+                self._scale.set_value(position / float(duration))
+        else:
+            self._elapsed.set_text(f"{_format_clock(position)} / 0:00")
+
+    def _on_playback_tick(self) -> bool:
+        """Refresh the elapsed label and the scale from the pipeline.
+
+        @tags: #scope/widget #action/render #scope/file-ops
+        """
+        if self._playback is None or not self._playing:
+            self._tick = 0
+            return False
+        self._refresh_clock()
+        return True
+
+    def _on_bus_message(self, _bus, message) -> None:
+        """Refresh duration, handle end-of-stream, or fall back on error.
+
+        @tags: #scope/widget #action/bind #action/clear #scope/file-ops #complexity/high
+        """
+        try:
+            from gi.repository import Gst
+
+            message_type = message.type
+            if message_type == Gst.MessageType.ERROR:
+                err, _debug = message.parse_error()
+                print(f"[miller] Playback error: {err}")
+                self._fail_playback()
+                return
+            if message_type in (
+                Gst.MessageType.ASYNC_DONE,
+                Gst.MessageType.DURATION_CHANGED,
+            ):
+                self._refresh_clock()
+                return
+            if message_type == Gst.MessageType.EOS:
+                playback = self._playback
+                if playback is not None:
+                    seek = getattr(playback, "seek", None)
+                    pause = getattr(playback, "pause", None)
+                    if seek is not None:
+                        seek(0.0)
+                    if pause is not None:
+                        pause()
+                self._playing = False
+                self._set_play_icon(False)
+                if self._tick:
+                    GLib.source_remove(self._tick)
+                    self._tick = 0
+                self._refresh_clock()
+        except Exception:
+            self._fail_playback()
+
+    def _fail_playback(self) -> None:
+        """Stop the pipeline and show the icon plus the metadata already on screen.
+
+        @tags: #scope/widget #action/clear #scope/file-ops
+        """
+        self._stop_playback()
+        self._show_icon_body()
+
+    def _stop_playback(self) -> None:
+        """NULL the pipeline and drop the position tick.
+
+        @tags: #scope/widget #action/clear #lifecycle/destroy #scope/file-ops
+        """
+        tick = self._tick
+        self._tick = 0
+        if tick:
+            GLib.source_remove(tick)
+        playback = self._playback
+        self._playback = None
+        self._playing = False
+        self._play_button = None
+        self._video_stack = None
+        self._media_kind = ""
+        if playback is not None:
+            stop = getattr(playback, "stop", None)
+            if stop is not None:
+                stop()
 
     def _image_widget(self, meta: dict) -> Gtk.Widget:
         """_image_widget.
@@ -418,6 +1229,8 @@ class PreviewPane(Gtk.Box):
         frame.set_halign(Gtk.Align.FILL)
         label = Gtk.Label(label=text)
         label.set_selectable(True)
+        # Focus stays on the column. Mouse selection still works.
+        label.set_can_focus(False)
         label.set_line_wrap(True)
         label.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
         label.set_halign(Gtk.Align.START)
