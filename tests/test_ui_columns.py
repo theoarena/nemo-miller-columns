@@ -1,10 +1,13 @@
 """Widget tests for the Miller column, preview, and board."""
 
 import base64
+import contextlib
+import cairo
 import inspect
 import os
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from types import SimpleNamespace
@@ -23,6 +26,7 @@ import gi
 gi.require_version("Gdk", "3.0")
 gi.require_version("GdkPixbuf", "2.0")
 gi.require_version("Gtk", "3.0")
+gi.require_version("Gst", "1.0")
 from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango
 
 from miller.data import FileEntry, get_file_metadata
@@ -34,7 +38,9 @@ from miller.ui.column import BACKGROUND_MENU_LABELS, CONTEXT_MENU_LABELS
 from miller.ui.open_with import build_app_chooser
 from miller.ui.preview import _PREVIEW_METADATA_FIELDS, icon_tint, pack_metadata_rows
 import miller.data as data_module
+import miller.preview_support as preview_support
 import miller.ui.column as column_module
+import miller.ui.preview as preview_module
 import miller.ui.nemo_items as nemo_items
 import miller.ui.open_with as open_with_module
 
@@ -346,6 +352,19 @@ class MillerColumnsUiTests(unittest.TestCase):
         nemo_items.load_actions = lambda *a, **k: []
         nemo_items.load_scripts = lambda *a, **k: []
         nemo_items.extension_items = lambda *a, **k: []
+        # Background extras depend on the host (Templates, a terminal, pkexec).
+        # Tests that care about them opt in. The rest keep the old layout.
+        self._system_saved = {
+            "terminal_available": data_module.terminal_available,
+            "root_launch_available": data_module.root_launch_available,
+            "list_document_templates": data_module.list_document_templates,
+            "open_terminal": data_module.open_terminal,
+            "open_as_root": data_module.open_as_root,
+            "create_document": data_module.create_document,
+        }
+        data_module.terminal_available = lambda path: False
+        data_module.root_launch_available = lambda path: False
+        data_module.list_document_templates = lambda: None
 
     def tearDown(self):
         if hasattr(self, "_old_width_store"):
@@ -358,6 +377,10 @@ class MillerColumnsUiTests(unittest.TestCase):
         if saved is not None:
             for name, value in saved.items():
                 setattr(nemo_items, name, value)
+        system = getattr(self, "_system_saved", None)
+        if system is not None:
+            for name, value in system.items():
+                setattr(data_module, name, value)
         window = getattr(self, "window", None)
         if window is not None:
             window.destroy()
@@ -576,6 +599,9 @@ class MillerColumnsUiTests(unittest.TestCase):
             self.assertEqual(calls[before:], [os.path.abspath(tmp)])
             self.assertEqual(view.preview_pane.get_title(), "note.txt")
             self.assertEqual(view.preview_pane.preview_kind, "text")
+            self.assertTrue(
+                pump_until(lambda: "hello miller" in "\n".join(_label_texts(view.preview_pane)))
+            )
             blob = "\n".join(_label_texts(view.preview_pane))
             meta = get_file_metadata(note)
             self.assertTrue(meta["size_human"] in blob or "Size" in blob)
@@ -766,10 +792,13 @@ class MillerColumnsUiTests(unittest.TestCase):
             self.assertEqual(view.preview_pane.get_title(), "alpha.txt")
             self.assertEqual(view.preview_pane.preview_kind, "text")
             self.assertTrue(_has_ancestor(view.preview_pane, view.columns_box))
+            self.assertTrue(
+                pump_until(lambda: "hello preview" in "\n".join(_label_texts(view.preview_pane)))
+            )
             blob = "\n".join(_label_texts(view.preview_pane))
             self.assertIn("hello preview", blob)
 
-    def test_left_returns_to_parent_and_prunes_grandchildren(self):
+    def test_left_returns_to_parent_and_preserves_grandchildren(self):
         with tempfile.TemporaryDirectory() as tmp:
             child = os.path.join(tmp, "child")
             alpha = os.path.join(child, "alpha")
@@ -789,9 +818,10 @@ class MillerColumnsUiTests(unittest.TestCase):
             self.assertEqual(view.columns[2].directory_path, os.path.abspath(alpha))
             view.columns[1].handle_key(Gdk.KEY_Left)
             self.assertEqual(view.focused_index, 0)
-            self.assertEqual(len(view.columns), 2)
+            self.assertEqual(len(view.columns), 3)
             self.assertEqual(view.columns[0].directory_path, os.path.abspath(tmp))
             self.assertEqual(view.columns[1].directory_path, os.path.abspath(child))
+            self.assertEqual(view.columns[2].directory_path, os.path.abspath(alpha))
             self.assertEqual(view.get_active_path(), os.path.abspath(tmp))
 
     def test_left_on_root_climbs_to_parent(self):
@@ -818,6 +848,9 @@ class MillerColumnsUiTests(unittest.TestCase):
             sub = os.path.join(root, "sub")
             deep = os.path.join(sub, "deep")
             os.makedirs(deep)
+            note = os.path.join(deep, "note.txt")
+            with open(note, "w", encoding="utf-8") as handle:
+                handle.write("deep note")
             elsewhere = os.path.join(tmp, "elsewhere")
             os.makedirs(elsewhere)
             calls = []
@@ -826,10 +859,24 @@ class MillerColumnsUiTests(unittest.TestCase):
             view.flush_selection()
             view.columns[1].select_name("deep")
             view.flush_selection()
+            view.columns[2].select_name("note.txt")
+            view.flush_selection()
             self.assertEqual(len(view.columns), 3)
+            self.assertTrue(_has_ancestor(view.preview_pane, view.columns_box))
             left = view.columns[0]
             child = view.columns[2]
             marked = len(calls)
+            view.set_root_path(root)
+            self.assertIs(view.columns[0], left)
+            self.assertEqual(view.focused_index, 0)
+            self.assertEqual(view.get_active_path(), os.path.abspath(root))
+            self.assertEqual(len(view.columns), 3)
+            self.assertIs(view.columns[2], child)
+            self.assertEqual(view.columns[2].directory_path, os.path.abspath(deep))
+            self.assertTrue(_has_ancestor(view.preview_pane, view.columns_box))
+            self.assertEqual(view.preview_pane.get_title(), "note.txt")
+            self.assertEqual(calls[-1], os.path.abspath(root))
+
             view.set_root_path(sub)
             self.assertIs(view.columns[0], left)
             self.assertEqual(view.columns[0].directory_path, os.path.abspath(root))
@@ -837,8 +884,9 @@ class MillerColumnsUiTests(unittest.TestCase):
             self.assertEqual(view.get_active_path(), os.path.abspath(sub))
             self.assertIs(view.columns[2], child)
             self.assertEqual(view.columns[2].directory_path, os.path.abspath(deep))
+            self.assertTrue(_has_ancestor(view.preview_pane, view.columns_box))
+            self.assertEqual(view.preview_pane.get_title(), "note.txt")
             self.assertEqual(calls[-1], os.path.abspath(sub))
-            self.assertEqual(view.preview_pane.preview_kind, "")
 
             again = len(calls)
             view.set_root_path(sub)
@@ -850,6 +898,7 @@ class MillerColumnsUiTests(unittest.TestCase):
             self.assertEqual(view.columns[0].directory_path, os.path.abspath(elsewhere))
             self.assertEqual(view.focused_index, 0)
             self.assertEqual(view.get_active_path(), os.path.abspath(elsewhere))
+            self.assertFalse(_has_ancestor(view.preview_pane, view.columns_box))
             self.assertEqual(calls[-1], os.path.abspath(elsewhere))
 
     def test_create_rename_and_trash(self):
@@ -2176,13 +2225,536 @@ class MillerColumnsUiTests(unittest.TestCase):
             with tempfile.TemporaryDirectory() as tmp:
                 view = self.mount(MillerColumnsView(tmp))
                 column = view.columns[0]
-                menu = column._build_context_menu(background=True)
-                self.assertEqual(_menu_outline(menu), ["New Folder", "Paste", "---", "Empty action", "Properties"])
-                self.assertEqual(BACKGROUND_MENU_LABELS, ("New Folder", "Paste", "Properties"))
-                column._on_menu_activate(None, "Properties", True)
-                self.assertEqual(calls, [[column.directory_path]])
+                saved_actions = (
+                    data_module.terminal_available,
+                    data_module.root_launch_available,
+                    data_module.list_document_templates,
+                    data_module.open_terminal,
+                    data_module.create_document,
+                )
+                launched = []
+                data_module.terminal_available = lambda path: True
+                data_module.root_launch_available = lambda path: True
+                data_module.list_document_templates = lambda: [("Notes.txt", os.path.join(tmp, "Notes.txt"))]
+                data_module.open_terminal = lambda path: launched.append(path) or True
+                try:
+                    menu = column._build_context_menu(background=True)
+                    self.assertEqual(
+                        _menu_outline(menu),
+                        [
+                            "New Folder",
+                            "New Document",
+                            "Paste",
+                            "---",
+                            "Open in Terminal",
+                            "Open as Root",
+                            "---",
+                            "Empty action",
+                            "Properties",
+                        ],
+                    )
+                    self.assertEqual(
+                        BACKGROUND_MENU_LABELS,
+                        (
+                            "New Folder",
+                            "New Document",
+                            "Paste",
+                            "Open in Terminal",
+                            "Open as Root",
+                            "Properties",
+                        ),
+                    )
+                    items = dict(zip(_menu_outline(menu), menu.get_children()))
+                    items["Open in Terminal"].activate()
+                    self.assertEqual(launched, [column.directory_path])
+                    column._on_menu_activate(None, "Properties", True)
+                    self.assertEqual(calls, [[column.directory_path]])
+
+                    data_module.terminal_available = lambda path: False
+                    data_module.root_launch_available = lambda path: False
+                    data_module.list_document_templates = lambda: None
+                    hidden = column._build_context_menu(background=True)
+                    self.assertEqual(
+                        _menu_outline(hidden),
+                        ["New Folder", "Paste", "---", "Empty action", "Properties"],
+                    )
+                finally:
+                    (
+                        data_module.terminal_available,
+                        data_module.root_launch_available,
+                        data_module.list_document_templates,
+                        data_module.open_terminal,
+                        data_module.create_document,
+                    ) = saved_actions
         finally:
             column_module.show_item_properties = original
+
+    def test_preview_shell_paints_before_text_arrives_and_drops_stale_results(self):
+        note_started = threading.Event()
+        note_release = threading.Event()
+        old_started = threading.Event()
+        old_release = threading.Event()
+        original = preview_module.load_text_preview
+
+        def blocked(path):
+            name = os.path.basename(path)
+            if name == "note.txt":
+                note_started.set()
+                note_release.wait(2)
+                return original(path)
+            if name == "old.txt":
+                old_started.set()
+                old_release.wait(3)
+                return "OLD-TEXT-BODY"
+            return original(path)
+
+        preview_module.load_text_preview = blocked
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                note = os.path.join(tmp, "note.txt")
+                with open(note, "w", encoding="utf-8") as handle:
+                    handle.write("hello miller")
+                old = os.path.join(tmp, "old.txt")
+                with open(old, "w", encoding="utf-8") as handle:
+                    handle.write("old")
+                new = os.path.join(tmp, "new.txt")
+                with open(new, "w", encoding="utf-8") as handle:
+                    handle.write("NEW-TEXT-BODY")
+
+                pane = PreviewPane()
+                pane.update_file(note)
+                self.assertEqual(pane.get_title(), "note.txt")
+                self.assertEqual(pane.preview_kind, "text")
+                self.assertTrue(pump_until(lambda: note_started.is_set(), seconds=1))
+                self.assertNotIn("hello miller", "\n".join(_label_texts(pane)))
+                tiles = [
+                    child
+                    for child in _walk(pane)
+                    if child.get_style_context().has_class("mc-preview-tile")
+                ]
+                self.assertTrue(tiles)
+                self.assertIn("Size", _label_texts(pane))
+                note_release.set()
+
+                pane.update_file(old)
+                self.assertTrue(pump_until(lambda: old_started.is_set(), seconds=1))
+                pane.update_file(new)
+                self.assertTrue(
+                    pump_until(lambda: "NEW-TEXT-BODY" in "\n".join(_label_texts(pane)))
+                )
+                old_release.set()
+                pump()
+                time.sleep(0.05)
+                pump()
+                blob = "\n".join(_label_texts(pane))
+                self.assertIn("NEW-TEXT-BODY", blob)
+                self.assertNotIn("OLD-TEXT-BODY", blob)
+                self.assertNotIn("hello miller", blob)
+        finally:
+            note_release.set()
+            old_release.set()
+            preview_module.load_text_preview = original
+
+    def test_missing_capability_keeps_the_icon(self):
+        original_poppler = preview_support.has_poppler
+        original_gst = preview_support.has_gst_playback
+        preview_support.has_poppler = lambda: False
+        preview_support.has_gst_playback = lambda: False
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                pdf = os.path.join(tmp, "spec.pdf")
+                with open(pdf, "wb") as handle:
+                    handle.write(b"%PDF-1.4")
+                song = os.path.join(tmp, "song.mp3")
+                with open(song, "wb") as handle:
+                    handle.write(b"ID3")
+                pane = PreviewPane()
+                pane.update_file(pdf)
+                pump()
+                self.assertEqual(pane.preview_kind, "pdf")
+                self.assertTrue(
+                    any(child.get_style_context().has_class("mc-preview-tile") for child in _walk(pane))
+                )
+                self.assertFalse(any(isinstance(child, Gtk.Button) for child in _walk(pane)))
+                pane.update_file(song)
+                pump()
+                self.assertEqual(pane.preview_kind, "audio")
+                self.assertTrue(
+                    any(child.get_style_context().has_class("mc-preview-tile") for child in _walk(pane))
+                )
+                self.assertFalse(any(isinstance(child, Gtk.Button) for child in _walk(pane)))
+        finally:
+            preview_support.has_poppler = original_poppler
+            preview_support.has_gst_playback = original_gst
+
+    def test_media_preloads_paused_pipeline_and_stops_on_selection_change(self):
+        events = []
+
+        class FakeBus:
+            def connect(self, signal, callback):
+                events.append(("connect", signal))
+                self.callback = callback
+
+        class FakePlayback:
+            def __init__(self):
+                self.bus = FakeBus()
+                self.widget = Gtk.Label(label="sink")
+
+            def play(self):
+                events.append("play")
+
+            def pause(self):
+                events.append("pause")
+
+            def stop(self):
+                events.append("stop")
+
+            def seek(self, fraction):
+                events.append(("seek", fraction))
+
+            def query_times(self):
+                return (0, 10_000_000_000)
+
+        def open_playback(path, kind):
+            events.append(("open", kind, path))
+            return FakePlayback()
+
+        original_open = preview_module.open_playback
+        original_gst = preview_support.has_gst_playback
+        preview_module.open_playback = open_playback
+        preview_support.has_gst_playback = lambda: True
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                song = os.path.join(tmp, "song.mp3")
+                with open(song, "wb") as handle:
+                    handle.write(b"ID3")
+                other = os.path.join(tmp, "other.txt")
+                with open(other, "w", encoding="utf-8") as handle:
+                    handle.write("later")
+                pane = PreviewPane()
+                pane.update_file(song)
+                self.assertEqual(pane.preview_kind, "audio")
+                self.assertEqual(events[0], ("open", "audio", os.path.abspath(song)))
+                self.assertIn("pause", events)
+                self.assertNotIn("play", events)
+                self.assertIsNotNone(pane._playback)
+                buttons = [
+                    child
+                    for child in _walk(pane)
+                    if isinstance(child, Gtk.Button)
+                    and child.get_style_context().has_class("mc-preview-play")
+                ]
+                self.assertEqual(len(buttons), 1)
+                self.assertEqual(buttons[0].get_tooltip_text(), "Play")
+                buttons[0].clicked()
+                self.assertIn("play", events)
+                self.assertEqual(buttons[0].get_tooltip_text(), "Pause")
+                buttons[0].clicked()
+                self.assertEqual(events.count("pause"), 2)
+                self.assertEqual(buttons[0].get_tooltip_text(), "Play")
+                pane.update_file(other)
+                self.assertIn("stop", events)
+                self.assertIsNone(pane._playback)
+                self.assertEqual(pane.preview_kind, "text")
+        finally:
+            preview_module.open_playback = original_open
+            preview_support.has_gst_playback = original_gst
+
+    def test_video_poster_uses_thumbnail_then_switches_on_play(self):
+        events = []
+
+        class FakeBus:
+            def connect(self, signal, callback):
+                self.callback = callback
+
+        class FakePlayback:
+            def __init__(self):
+                self.bus = FakeBus()
+                self.widget = Gtk.Label(label="sink")
+
+            def play(self):
+                events.append("play")
+
+            def pause(self):
+                events.append("pause")
+
+            def stop(self):
+                events.append("stop")
+
+            def seek(self, fraction):
+                events.append(("seek", fraction))
+
+            def query_times(self):
+                return (0, 5_000_000_000)
+
+        original_open = preview_module.open_playback
+        original_thumb = preview_module.video_thumbnail_path
+        original_gst = preview_support.has_gst_playback
+        preview_module.open_playback = lambda path, kind: FakePlayback()
+        preview_support.has_gst_playback = lambda: True
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                clip = os.path.join(tmp, "clip.mp4")
+                with open(clip, "wb") as handle:
+                    handle.write(b"ftyp")
+                thumb = os.path.join(tmp, "thumb.png")
+                with open(thumb, "wb") as handle:
+                    handle.write(_PNG_1X1)
+                preview_module.video_thumbnail_path = lambda path: thumb
+                pane = PreviewPane()
+                pane.update_file(clip)
+                self.assertEqual(pane.preview_kind, "video")
+                self.assertIsNotNone(pane._video_stack)
+                self.assertEqual(pane._video_stack.get_visible_child_name(), "poster")
+                self.assertIsNotNone(pane._play_button)
+                pane._play_button.clicked()
+                self.assertEqual(pane._video_stack.get_visible_child_name(), "video")
+                self.assertIn("play", events)
+
+                preview_module.video_thumbnail_path = lambda path: None
+                pane.update_file(clip)
+                self.assertEqual(pane._video_stack.get_visible_child_name(), "video")
+        finally:
+            preview_module.open_playback = original_open
+            preview_module.video_thumbnail_path = original_thumb
+            preview_support.has_gst_playback = original_gst
+
+    def test_media_timeline_seeks_and_shows_duration(self):
+        class FakeBus:
+            def connect(self, signal, callback):
+                self.callback = callback
+
+        class FakePlayback:
+            def __init__(self):
+                self.bus = FakeBus()
+                self.widget = Gtk.Label(label="sink")
+                self.seeks = []
+
+            def play(self):
+                pass
+
+            def pause(self):
+                pass
+
+            def stop(self):
+                pass
+
+            def seek(self, fraction):
+                self.seeks.append(fraction)
+
+            def query_times(self):
+                return (2_000_000_000, 10_000_000_000)
+
+        playback = FakePlayback()
+        original_open = preview_module.open_playback
+        original_gst = preview_support.has_gst_playback
+        original_thumb = preview_module.video_thumbnail_path
+        preview_module.open_playback = lambda path, kind: playback
+        preview_module.video_thumbnail_path = lambda path: None
+        preview_support.has_gst_playback = lambda: True
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                for name, kind in (("song.mp3", "audio"), ("clip.mp4", "video")):
+                    path_media = os.path.join(tmp, name)
+                    with open(path_media, "wb") as handle:
+                        handle.write(b"data")
+                    playback.seeks.clear()
+                    pane = PreviewPane()
+                    pane.update_file(path_media)
+                    self.assertEqual(pane.preview_kind, kind)
+                    scales = [child for child in _walk(pane) if isinstance(child, Gtk.Scale)]
+                    self.assertEqual(len(scales), 1)
+                    scales[0].emit("change-value", Gtk.ScrollType.NONE, 0.5)
+                    self.assertEqual(playback.seeks, [0.5])
+                    # Duration arrives on the bus after preroll.
+                    from gi.repository import Gst
+
+                    class Msg:
+                        type = Gst.MessageType.DURATION_CHANGED
+
+                    playback.bus.callback(playback.bus, Msg())
+                    self.assertIn("0:02 / 0:10", _label_texts(pane))
+        finally:
+            preview_module.open_playback = original_open
+            preview_module.video_thumbnail_path = original_thumb
+            preview_support.has_gst_playback = original_gst
+
+    def test_media_eos_resets_to_play(self):
+        class FakeBus:
+            def connect(self, signal, callback):
+                self.callback = callback
+
+        class FakePlayback:
+            def __init__(self):
+                self.bus = FakeBus()
+                self.widget = None
+                self.events = []
+
+            def play(self):
+                self.events.append("play")
+
+            def pause(self):
+                self.events.append("pause")
+
+            def stop(self):
+                self.events.append("stop")
+
+            def seek(self, fraction):
+                self.events.append(("seek", fraction))
+
+            def query_times(self):
+                return (0, 4_000_000_000)
+
+        playback = FakePlayback()
+        original_open = preview_module.open_playback
+        original_gst = preview_support.has_gst_playback
+        preview_module.open_playback = lambda path, kind: playback
+        preview_support.has_gst_playback = lambda: True
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                song = os.path.join(tmp, "song.mp3")
+                with open(song, "wb") as handle:
+                    handle.write(b"ID3")
+                pane = PreviewPane()
+                pane.update_file(song)
+                button = next(
+                    child
+                    for child in _walk(pane)
+                    if isinstance(child, Gtk.Button)
+                    and child.get_style_context().has_class("mc-preview-play")
+                )
+                button.clicked()
+                self.assertEqual(button.get_tooltip_text(), "Pause")
+                from gi.repository import Gst
+
+                class Msg:
+                    type = Gst.MessageType.EOS
+
+                playback.bus.callback(playback.bus, Msg())
+                self.assertEqual(button.get_tooltip_text(), "Play")
+                self.assertIn(("seek", 0.0), playback.events)
+                self.assertFalse(pane._playing)
+        finally:
+            preview_module.open_playback = original_open
+            preview_support.has_gst_playback = original_gst
+
+    def test_open_playback_failure_on_select_shows_icon(self):
+        original_open = preview_module.open_playback
+        original_gst = preview_support.has_gst_playback
+        preview_module.open_playback = lambda path, kind: None
+        preview_support.has_gst_playback = lambda: True
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                song = os.path.join(tmp, "song.mp3")
+                with open(song, "wb") as handle:
+                    handle.write(b"ID3")
+                pane = PreviewPane()
+                pane.update_file(song)
+                self.assertEqual(pane.preview_kind, "audio")
+                self.assertTrue(
+                    any(child.get_style_context().has_class("mc-preview-tile") for child in _walk(pane))
+                )
+                self.assertFalse(
+                    any(
+                        isinstance(child, Gtk.Button)
+                        and child.get_style_context().has_class("mc-preview-play")
+                        for child in _walk(pane)
+                    )
+                )
+        finally:
+            preview_module.open_playback = original_open
+            preview_support.has_gst_playback = original_gst
+
+    def test_video_thumbnail_path_returns_none_without_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            clip = os.path.join(tmp, "fresh.mp4")
+            with open(clip, "wb") as handle:
+                handle.write(b"ftyp")
+            self.assertIsNone(preview_module.video_thumbnail_path(clip))
+
+    @unittest.skipUnless(preview_support.has_poppler(), "Poppler typelib missing")
+    def test_pdf_loader_and_pane_render_real_page(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf_path = os.path.join(tmp, "page.pdf")
+            surface = cairo.PDFSurface(pdf_path, 200, 100)
+            context = cairo.Context(surface)
+            context.set_source_rgb(0, 0, 0)
+            context.move_to(20, 50)
+            context.show_text("miller")
+            context.show_page()
+            surface.finish()
+            self.assertTrue(os.path.isfile(pdf_path))
+            payload = preview_module.load_pdf_preview(pdf_path, 0, 320)
+            self.assertIsNotNone(payload)
+            self.assertEqual(payload["page"], 0)
+            self.assertEqual(payload["pages"], 1)
+            self.assertTrue(payload["png"])
+            pane = PreviewPane()
+            pane.update_file(pdf_path)
+            self.assertEqual(pane.preview_kind, "pdf")
+            self.assertTrue(
+                pump_until(lambda: any("Page 1 of" in text for text in _label_texts(pane)))
+            )
+            self.assertTrue(
+                any(
+                    isinstance(child, Gtk.Image) and child.get_pixbuf() is not None
+                    for child in _walk(pane)
+                )
+            )
+
+    def test_corrupt_pdf_returns_none_and_logs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf_path = os.path.join(tmp, "broken.pdf")
+            with open(pdf_path, "wb") as handle:
+                handle.write(b"%PDF-not-a-real-file")
+            import io
+
+            capture = io.StringIO()
+            with contextlib.redirect_stdout(capture):
+                result = preview_module.load_pdf_preview(pdf_path, 0, 320)
+            self.assertIsNone(result)
+            self.assertIn("[miller]", capture.getvalue())
+
+    def test_preview_loaders_honor_limits(self):
+        original_text = preview_module.TEXT_BYTE_LIMIT
+        original_size = preview_module.os.path.getsize
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                path = os.path.join(tmp, "lines.txt")
+                with open(path, "w", encoding="utf-8") as handle:
+                    handle.write("".join(f"line-{index}\n" for index in range(30)))
+                text = preview_module.load_text_preview(path)
+                self.assertEqual(len(text.splitlines()), 20)
+                preview_module.TEXT_BYTE_LIMIT = 4
+                self.assertEqual(preview_module.load_text_preview(path), "line")
+                preview_module.os.path.getsize = lambda _path: preview_module.PDF_BYTE_LIMIT + 1
+                self.assertIsNone(preview_module.load_pdf_preview(path, 0, 320))
+        finally:
+            preview_module.TEXT_BYTE_LIMIT = original_text
+            preview_module.os.path.getsize = original_size
+
+    def test_new_document_creates_file_and_starts_rename(self):
+        saved = data_module.list_document_templates
+        data_module.list_document_templates = lambda: []
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                view = self.mount(MillerColumnsView(tmp))
+                column = view.columns[0]
+                menu = column._build_context_menu(background=True)
+                new_doc = next(item for item in menu.get_children() if item.get_label() == "New Document")
+                empty = next(
+                    child
+                    for child in new_doc.get_submenu().get_children()
+                    if child.get_label() == "Empty Document"
+                )
+                empty.activate()
+                created = os.path.join(os.path.abspath(tmp), "Empty Document")
+                self.assertTrue(os.path.isfile(created))
+                self.assertEqual(column.get_selected().name, "Empty Document")
+                row = _row_named(column, "Empty Document")
+                self.assertIsNotNone(getattr(row, "rename_widget", None))
+        finally:
+            data_module.list_document_templates = saved
 
     def test_nemo_menu_item_conversion(self):
         class _Ext:
@@ -2652,8 +3224,10 @@ class MillerColumnsUiTests(unittest.TestCase):
             hold_names.add("leaf")
             with tempfile.TemporaryDirectory() as tmp:
                 mid = os.path.join(tmp, "mid")
+                other = os.path.join(tmp, "other")
                 leaf = os.path.join(mid, "leaf")
                 os.makedirs(leaf)
+                os.makedirs(other)
                 view = self.mount(MillerColumnsView(tmp), wait=False)
                 wait_loaded(view.columns[0])
                 view.columns[0].select_name("mid")
@@ -2663,10 +3237,18 @@ class MillerColumnsUiTests(unittest.TestCase):
                 self.assertTrue(loading._loading)
                 leaf_cancel = held[-1][1]
                 view.columns[1].handle_key(Gdk.KEY_Left)
+                self.assertFalse(leaf_cancel.is_cancelled())
+                self.assertIn(loading, view.columns)
+                self.assertEqual(len(view.columns), 3)
+                self.assertEqual(view.focused_index, 0)
+
+                # Branching to another item afterwards discards and cancels it.
+                view.columns[0].handle_key(Gdk.KEY_Down)
+                view.flush_selection()
                 self.assertTrue(leaf_cancel.is_cancelled())
                 self.assertNotIn(loading, view.columns)
-                self.assertEqual(len(view.columns), 2)
-                self.assertEqual(view.focused_index, 0)
+                self.assertEqual(view.columns[1].directory_path, os.path.abspath(other))
+                wait_loaded(view.columns[1])
         finally:
             column_list.list_directory_async = real
             MillerColumnsView._wait_for_column_load = previous
@@ -2859,6 +3441,340 @@ class MillerColumnsUiTests(unittest.TestCase):
         finally:
             data_module.transfer_uris = original_transfer
             Gtk.Menu.popup = original_popup
+
+    def _mount_narrow_chain(self, root_dir, segments, file_name=None, width=500, height=420):
+        self.window.set_default_size(width, height)
+        view = MillerColumnsView(root_dir)
+        self.window.add(view)
+        self.window.show_all()
+        self.window.resize(width, height)
+        rect = Gdk.Rectangle()
+        rect.x = 0
+        rect.y = 0
+        rect.width = width
+        rect.height = height
+        view.size_allocate(rect)
+        pump()
+        wait_loaded(view.columns[0])
+        for idx, name in enumerate(segments):
+            view.columns[idx].select_name(name)
+            view.flush_selection()
+            wait_loaded(view.columns[idx + 1])
+        if file_name is not None:
+            view.columns[-1].select_name(file_name)
+            view.flush_selection()
+        pump()
+        view.size_allocate(rect)
+        pump()
+        return view, rect
+
+    def _column_bounds(self, view, column):
+        coords = column.translate_coordinates(view.columns_box, 0, 0)
+        self.assertIsNotNone(coords)
+        left = float(coords[0])
+        return left, left + float(column.get_allocation().width)
+
+    def test_left_preserves_deep_chain_and_preview_with_minimal_scroll(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a = os.path.join(tmp, "A")
+            b = os.path.join(a, "B")
+            c = os.path.join(b, "C")
+            os.makedirs(c)
+            with open(os.path.join(c, "file.txt"), "w", encoding="utf-8") as handle:
+                handle.write("preview body")
+            view, _rect = self._mount_narrow_chain(tmp, ["A", "B", "C"], file_name="file.txt")
+            self.assertEqual(len(view.columns), 4)
+            self.assertTrue(_has_ancestor(view.preview_pane, view.columns_box))
+            adjustment = view.scroller.get_hadjustment()
+            initial_value = adjustment.get_value()
+            self.assertGreater(initial_value, 0.0)
+
+            # Moving Left from C to B: B is partially clipped on the left, so
+            # its left edge snaps to the viewport's left edge.
+            col_b_left, col_b_right = self._column_bounds(view, view.columns[2])
+            self.assertLess(col_b_left, initial_value)
+            view.columns[3].handle_key(Gdk.KEY_Left)
+            pump()
+            self.assertEqual(view.focused_index, 2)
+            self.assertEqual(len(view.columns), 4)
+            self.assertTrue(_has_ancestor(view.preview_pane, view.columns_box))
+            self.assertAlmostEqual(adjustment.get_value(), col_b_left, places=3)
+
+            # Moving Left from B to A: A is off-left, so A snaps to the left edge.
+            col_a_left, _ = self._column_bounds(view, view.columns[1])
+            view.columns[2].handle_key(Gdk.KEY_Left)
+            pump()
+            self.assertEqual(view.focused_index, 1)
+            self.assertEqual(len(view.columns), 4)
+            self.assertTrue(_has_ancestor(view.preview_pane, view.columns_box))
+            self.assertAlmostEqual(adjustment.get_value(), col_a_left, places=3)
+            self.assertGreaterEqual(col_b_right, adjustment.get_value())
+
+    def test_left_keeps_scroll_when_target_column_is_already_visible(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a = os.path.join(tmp, "A")
+            b = os.path.join(a, "B")
+            os.makedirs(b)
+            # Total width of 3 columns (720px) in a 520px viewport puts col 1
+            # and col 2 both completely inside [200, 720] at the right end.
+            view, _rect = self._mount_narrow_chain(tmp, ["A", "B"], width=520, height=420)
+            adjustment = view.scroller.get_hadjustment()
+            page = adjustment.get_page_size()
+            col1_left, col1_right = self._column_bounds(view, view.columns[1])
+            before = adjustment.get_value()
+            self.assertGreaterEqual(col1_left, before)
+            self.assertLessEqual(col1_right, before + page)
+
+            view.columns[2].handle_key(Gdk.KEY_Left)
+            pump()
+            self.assertEqual(view.focused_index, 1)
+            self.assertEqual(len(view.columns), 3)
+            self.assertAlmostEqual(adjustment.get_value(), before, places=3)
+
+    def test_left_on_root_climbs_preserving_chain_and_scrolls_left(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = os.path.join(tmp, "root")
+            a = os.path.join(root, "A")
+            b = os.path.join(a, "B")
+            os.makedirs(b)
+            with open(os.path.join(b, "note.txt"), "w", encoding="utf-8") as handle:
+                handle.write("keep me")
+            view, rect = self._mount_narrow_chain(root, ["A", "B"], file_name="note.txt")
+            self.assertEqual(len(view.columns), 3)
+            adjustment = view.scroller.get_hadjustment()
+            self.assertGreater(adjustment.get_value(), 0.0)
+
+            # Move Left to column 0 (root), then Left again to climb to tmp.
+            view.columns[2].handle_key(Gdk.KEY_Left)
+            pump()
+            view.columns[1].handle_key(Gdk.KEY_Left)
+            pump()
+            self.assertEqual(view.focused_index, 0)
+            view.columns[0].handle_key(Gdk.KEY_Left)
+            wait_loaded(view.columns[0])
+            view.size_allocate(rect)
+            pump()
+            self.assertEqual(len(view.columns), 4)
+            self.assertEqual(view.columns[0].directory_path, os.path.abspath(tmp))
+            self.assertEqual(view.columns[3].directory_path, os.path.abspath(b))
+            self.assertTrue(_has_ancestor(view.preview_pane, view.columns_box))
+            self.assertEqual(view.preview_pane.get_title(), "note.txt")
+            self.assertAlmostEqual(adjustment.get_value(), adjustment.get_lower(), places=3)
+
+    def test_right_into_already_open_folder_uses_minimal_scroll(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a = os.path.join(tmp, "A")
+            b = os.path.join(a, "B")
+            c = os.path.join(b, "C")
+            os.makedirs(c)
+            with open(os.path.join(c, "file.txt"), "w", encoding="utf-8") as handle:
+                handle.write("content")
+            view, _rect = self._mount_narrow_chain(tmp, ["A", "B", "C"], file_name="file.txt")
+            adjustment = view.scroller.get_hadjustment()
+            page = adjustment.get_page_size()
+
+            # Step Left all the way back to column 0 (viewport aligns at 0).
+            view.columns[3].handle_key(Gdk.KEY_Left)
+            pump()
+            view.columns[2].handle_key(Gdk.KEY_Left)
+            pump()
+            view.columns[1].handle_key(Gdk.KEY_Left)
+            pump()
+            self.assertEqual(view.focused_index, 0)
+            self.assertAlmostEqual(adjustment.get_value(), 0.0, places=3)
+
+            # Right into A (column 1): already 100% visible in [0, ~500], so no scroll.
+            col1_left, col1_right = self._column_bounds(view, view.columns[1])
+            self.assertLessEqual(col1_right, page)
+            view.columns[0].handle_key(Gdk.KEY_Right)
+            pump()
+            self.assertEqual(view.focused_index, 1)
+            self.assertEqual(len(view.columns), 4)
+            self.assertTrue(_has_ancestor(view.preview_pane, view.columns_box))
+            self.assertAlmostEqual(adjustment.get_value(), 0.0, places=3)
+
+            # Right into B (column 2): off-right, so right edge aligns to viewport right.
+            _col2_left, col2_right = self._column_bounds(view, view.columns[2])
+            self.assertGreater(col2_right, page)
+            view.columns[1].handle_key(Gdk.KEY_Right)
+            pump()
+            self.assertEqual(view.focused_index, 2)
+            self.assertEqual(len(view.columns), 4)
+            self.assertTrue(_has_ancestor(view.preview_pane, view.columns_box))
+            self.assertAlmostEqual(adjustment.get_value(), col2_right - page, places=3)
+
+    def test_right_back_into_already_previewed_file_and_multiselection_scrolls_to_end(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a = os.path.join(tmp, "A")
+            b = os.path.join(a, "B")
+            os.makedirs(b)
+            with open(os.path.join(b, "one.txt"), "w", encoding="utf-8") as handle:
+                handle.write("one")
+            with open(os.path.join(b, "two.txt"), "w", encoding="utf-8") as handle:
+                handle.write("two")
+
+            view, _rect = self._mount_narrow_chain(tmp, ["A", "B"], file_name="one.txt")
+            adjustment = view.scroller.get_hadjustment()
+            upper = adjustment.get_upper()
+            page = adjustment.get_page_size()
+
+            update_file_calls = []
+            orig_update_file = view.preview_pane.update_file
+            view.preview_pane.update_file = lambda path: (
+                update_file_calls.append(path) or orig_update_file(path)
+            )
+            update_sel_calls = []
+            orig_update_sel = view.preview_pane.update_selection
+            view.preview_pane.update_selection = lambda entries: (
+                update_sel_calls.append(list(entries)) or orig_update_sel(entries)
+            )
+            try:
+                view.columns[2].handle_key(Gdk.KEY_Left)
+                pump()
+                view.columns[1].handle_key(Gdk.KEY_Left)
+                pump()
+                self.assertAlmostEqual(adjustment.get_value(), 0.0, places=3)
+
+                view.columns[0].handle_key(Gdk.KEY_Right)
+                pump()
+                view.columns[1].handle_key(Gdk.KEY_Right)
+                pump()
+                self.assertEqual(view.focused_index, 2)
+                self.assertEqual(update_file_calls, [])
+                self.assertEqual(view.preview_pane.get_title(), "one.txt")
+                self.assertAlmostEqual(adjustment.get_value(), upper - page, places=3)
+
+                # Multi-selection summary in the trailing column is also preserved
+                # and scrolled into full view when returning Right.
+                col_b = view.columns[2]
+                col_b._set_selection(
+                    [_row_named(col_b, "one.txt"), _row_named(col_b, "two.txt")],
+                    notify=True,
+                )
+                view.flush_selection()
+                pump()
+                self.assertEqual(len(update_sel_calls), 1)
+                update_sel_calls.clear()
+
+                col_b.handle_key(Gdk.KEY_Left)
+                pump()
+                view.columns[1].handle_key(Gdk.KEY_Left)
+                pump()
+                self.assertAlmostEqual(adjustment.get_value(), 0.0, places=3)
+
+                view.columns[0].handle_key(Gdk.KEY_Right)
+                pump()
+                view.columns[1].handle_key(Gdk.KEY_Right)
+                pump()
+                self.assertEqual(view.focused_index, 2)
+                self.assertEqual(update_sel_calls, [])
+                self.assertEqual(
+                    [entry.name for entry in col_b.get_selected_entries()],
+                    ["one.txt", "two.txt"],
+                )
+                upper = adjustment.get_upper()
+                page = adjustment.get_page_size()
+                self.assertAlmostEqual(adjustment.get_value(), upper - page, places=3)
+            finally:
+                view.preview_pane.update_file = orig_update_file
+                view.preview_pane.update_selection = orig_update_sel
+
+    def test_click_already_open_folder_preserves_and_reveals_while_other_folder_prunes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a = os.path.join(tmp, "A")
+            other = os.path.join(tmp, "other")
+            b = os.path.join(a, "B")
+            c = os.path.join(b, "C")
+            os.makedirs(c)
+            os.makedirs(other)
+            with open(os.path.join(c, "file.txt"), "w", encoding="utf-8") as handle:
+                handle.write("hello")
+
+            view, rect = self._mount_narrow_chain(tmp, ["A", "B", "C"], file_name="file.txt")
+            adjustment = view.scroller.get_hadjustment()
+            # Move left to column 0 so C + preview are off-right and col 0 is at 0.
+            view.columns[3].handle_key(Gdk.KEY_Left)
+            pump()
+            view.columns[2].handle_key(Gdk.KEY_Left)
+            pump()
+            view.columns[1].handle_key(Gdk.KEY_Left)
+            pump()
+            self.assertAlmostEqual(adjustment.get_value(), 0.0, places=3)
+
+            # Click the already-open folder "A" in column 0: preserves chain and preview,
+            # keeps scroll on column 0 (no jump to the right end).
+            _click_row(view.columns[0], _row_named(view.columns[0], "A"))
+            pump()
+            self.assertEqual(len(view.columns), 4)
+            self.assertTrue(_has_ancestor(view.preview_pane, view.columns_box))
+            self.assertAlmostEqual(adjustment.get_value(), 0.0, places=3)
+
+            # Click a different folder "other" in column 0: prunes A..C + preview and scrolls to end.
+            _click_row(view.columns[0], _row_named(view.columns[0], "other"))
+            wait_loaded(view.columns[1])
+            view.size_allocate(rect)
+            pump()
+            self.assertEqual(len(view.columns), 2)
+            self.assertEqual(view.columns[1].directory_path, os.path.abspath(other))
+            self.assertFalse(_has_ancestor(view.preview_pane, view.columns_box))
+
+    def test_set_root_path_to_ancestor_preserves_chain_and_reveals_minimally(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a = os.path.join(tmp, "A")
+            b = os.path.join(a, "B")
+            c = os.path.join(b, "C")
+            os.makedirs(c)
+            with open(os.path.join(c, "file.txt"), "w", encoding="utf-8") as handle:
+                handle.write("hello")
+
+            view, _rect = self._mount_narrow_chain(tmp, ["A", "B", "C"], file_name="file.txt")
+            adjustment = view.scroller.get_hadjustment()
+            self.assertGreater(adjustment.get_value(), 0.0)
+
+            view.set_root_path(a)
+            pump()
+            self.assertEqual(view.focused_index, 1)
+            self.assertEqual(len(view.columns), 4)
+            self.assertTrue(_has_ancestor(view.preview_pane, view.columns_box))
+            col_a_left, _ = self._column_bounds(view, view.columns[1])
+            self.assertAlmostEqual(adjustment.get_value(), col_a_left, places=3)
+
+    def test_window_resize_does_not_auto_scroll(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a = os.path.join(tmp, "A")
+            b = os.path.join(a, "B")
+            c = os.path.join(b, "C")
+            os.makedirs(c)
+            with open(os.path.join(c, "file.txt"), "w", encoding="utf-8") as handle:
+                handle.write("hello")
+
+            view, rect = self._mount_narrow_chain(tmp, ["A", "B", "C"], file_name="file.txt")
+            adjustment = view.scroller.get_hadjustment()
+            # Move back to column 0 so scroll is at 0.0 and columns overflow on the right.
+            view.columns[3].handle_key(Gdk.KEY_Left)
+            pump()
+            view.columns[2].handle_key(Gdk.KEY_Left)
+            pump()
+            view.columns[1].handle_key(Gdk.KEY_Left)
+            pump()
+            self.assertAlmostEqual(adjustment.get_value(), 0.0, places=3)
+
+            # Resize wider and narrower without navigation; scroll offset stays at 0.0.
+            for new_width in (620, 460):
+                rect.width = new_width
+                self.window.resize(new_width, rect.height)
+                view.size_allocate(rect)
+                pump()
+                self.assertAlmostEqual(adjustment.get_value(), 0.0, places=3)
+
+            # Also verify an arbitrary user scroll offset is preserved on resize.
+            adjustment.set_value(120.0)
+            pump()
+            rect.width = 520
+            self.window.resize(520, rect.height)
+            view.size_allocate(rect)
+            pump()
+            self.assertAlmostEqual(adjustment.get_value(), 120.0, places=3)
 
 
 def _activate_menu(menu, label):

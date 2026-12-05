@@ -11,13 +11,18 @@ The new column lists itself off the GTK thread. Up/Down onto a directory
 opens that column on the next main-loop turn, so a folder that is still
 building rows is destroyed before another slice runs. A click, a
 file, and Right/Enter do not wait. Destroying a column cancels its
-listing, which is how Left, another click, or a further Up/Down abandons
-a folder that has not finished loading. Selecting a file, nothing, or
-several rows drops the columns to the right and points the active path
-at the column that holds the selection.
+listing, which is how another click or a further Up/Down abandons a
+folder that has not finished loading. Moving Left, climbing to a parent,
+or returning along an already-open folder keeps deeper columns and any
+mounted preview intact so the user can inspect ancestors without losing
+context; only branching to a different item, selecting nothing, or
+selecting several rows drops the columns to the right and points the
+active path at the column that holds the selection.
 ``focused_index`` is the directory Nemo was asked to show. The accent
 stays on the column the user is acting in, and keyboard focus follows
-the accent.
+the accent. Horizontal scrolling is one-shot per navigation: moving within
+the open chain reveals the focused column minimally, opening new content
+scrolls to the right end, and window resizes keep the current scroll offset.
 
 Same-window folder changes are the host's job via ``on_active_path_changed``.
 This module does not call ``open_in_same_window`` and does not start a
@@ -145,10 +150,13 @@ class MillerColumnsView(Gtk.EventBox):
         self._pending: Optional[tuple[MillerColumn, Optional[FileEntry]]] = None
         self._scroll_source = 0
         self._scrolling = False
+        self._pending_scroll: Optional[str] = None
+        self._pending_scroll_wait_layout = False
         # True while a column handle is dragged: the strip keeps its scroll
-        # offset instead of snapping to the right end.
+        # offset instead of jumping.
         self._resizing_column = False
         self._hscroll_changed_id = 0
+        self._columns_alloc_id = 0
         self._notified_path: Optional[str] = None
         self._dead = False
         self._current_column: Optional[MillerColumn] = None
@@ -175,12 +183,17 @@ class MillerColumnsView(Gtk.EventBox):
         self.columns_box.set_vexpand(True)
         self.scroller.add(self.columns_box)
         self.add(self.scroller)
-        # "changed" fires inside size-allocate, before paint, including when
-        # the window is resized. Value changes do not emit it, so jumping
-        # to the end here does not loop.
+        # Only apply a pending navigation scroll when layout settles; window
+        # resizes without a queued scroll leave the viewport where it is.
         hadjustment = self.scroller.get_hadjustment()
         if hadjustment is not None:
             self._hscroll_changed_id = hadjustment.connect("changed", self._on_hscroll_changed)
+        # Connect after Gtk.Box allocates its children so child allocations are
+        # up to date even when total width stays within page_size and
+        # hadjustment::changed does not emit.
+        self._columns_alloc_id = self.columns_box.connect_after(
+            "size-allocate", self._on_columns_size_allocate
+        )
 
         self.connect("destroy", self._on_destroy)
         self._append_column(os.path.abspath(os.path.expanduser(initial_path)))
@@ -188,19 +201,19 @@ class MillerColumnsView(Gtk.EventBox):
         self._mark_current_column(self.columns[0])
         self._notify_active_path()
         self.focus_active_column()
-        self._queue_scroll()
+        self._queue_scroll("end", wait_layout=True)
 
     def set_root_path(self, path: str) -> None:
         """Focus ``path`` if it is already a column, otherwise start over.
 
-        An existing column keeps everything to its left and its immediate
-        child. Anything deeper, and the preview, is dropped. A path that
-        is not in the chain replaces the chain with one new root column.
-        The active-path callback runs only when the focused directory changes.
+        An existing column keeps the entire open chain and any mounted preview
+        intact and minimally reveals that column. A path that is not in the
+        chain replaces the chain with one new root column. The active-path
+        callback runs only when the focused directory changes.
 
         Args:
             path: Directory to focus. Normalized with ``os.path.abspath``.
-    
+
         @tags: #scope/navigation #action/bind #scope/widget
         """
         path = os.path.abspath(os.path.expanduser(path))
@@ -209,13 +222,9 @@ class MillerColumnsView(Gtk.EventBox):
             if column.directory_path != path:
                 continue
             self.focused_index = index
-            # Keep the immediate child (index + 1). Deeper columns belong to
-            # a selection we are no longer standing on.
-            self._prune_from(index + 2)
-            self._unparent_preview()
             self._mark_current_column(self.columns[self.focused_index])
             self.focus_active_column()
-            self._queue_scroll()
+            self._queue_scroll("focus")
             self._notify_active_path()
             return
 
@@ -225,7 +234,7 @@ class MillerColumnsView(Gtk.EventBox):
         self.focused_index = 0
         self._mark_current_column(self.columns[0])
         self.focus_active_column()
-        self._queue_scroll()
+        self._queue_scroll("end", wait_layout=True)
         self._notify_active_path()
 
     def get_active_path(self) -> str:
@@ -306,12 +315,79 @@ class MillerColumnsView(Gtk.EventBox):
         finally:
             self._scrolling = False
 
+    def _scroll_column_into_view(self, column: MillerColumn) -> None:
+        """Scroll horizontally only as far as needed to keep ``column`` visible.
+
+        Columns already 100% inside the viewport leave the scroll offset
+        unchanged. Off-left (or wider-than-viewport) columns align to the left
+        edge; off-right columns align to the right edge.
+
+        @tags: #scope/widget #action/render
+        """
+        if (
+            self._dead
+            or self._scrolling
+            or self._resizing_column
+            or not self.get_realized()
+            or column not in self.columns
+        ):
+            return
+        adjustment = self.scroller.get_hadjustment()
+        if adjustment is None:
+            return
+        alloc = column.get_allocation()
+        coords = column.translate_coordinates(self.columns_box, 0, 0) if alloc.width > 1 else None
+        if coords is not None:
+            col_left = float(coords[0])
+            col_right = col_left + float(alloc.width)
+        else:
+            # Before first allocation, sum fixed column widths (columns_box has spacing=0).
+            idx = self.columns.index(column)
+            col_left = float(sum(c.get_column_width() for c in self.columns[:idx]))
+            col_right = col_left + float(column.get_column_width())
+
+        lower = adjustment.get_lower()
+        upper = adjustment.get_upper()
+        page = adjustment.get_page_size()
+        max_val = max(lower, upper - page)
+        view_left = adjustment.get_value()
+        view_right = view_left + page
+        if col_left >= view_left and col_right <= view_right:
+            return
+        if col_left < view_left or (col_right - col_left) >= page:
+            target = col_left
+        else:
+            target = col_right - page
+        target = max(lower, min(max_val, target))
+        self._scrolling = True
+        try:
+            adjustment.set_value(target)
+        finally:
+            self._scrolling = False
+
     def _on_hscroll_changed(self, _adjustment: Gtk.Adjustment) -> None:
-        """_on_hscroll_changed.
+        """Apply a pending navigation scroll when adjustment bounds update.
+
+        Returns immediately when no scroll is pending so window resizes never
+        pull the viewport away from the user's current offset.
 
         @tags: #scope/widget #action/bind #action/render
         """
-        self._scroll_to_end()
+        if self._pending_scroll is None:
+            return
+        self._apply_pending_scroll(consume=True)
+
+    def _on_columns_size_allocate(self, _widget: Gtk.Widget, _allocation) -> None:
+        """Consume layout-waiting scrolls when ``columns_box`` finishes layout.
+
+        Adding a widget while total width stays within ``page_size`` does not
+        change ``hadjustment`` bounds; consuming here prevents a stale scroll
+        from firing on a later window resize.
+
+        @tags: #scope/widget #action/bind #action/render
+        """
+        if self._pending_scroll is not None and self._pending_scroll_wait_layout:
+            self._apply_pending_scroll(consume=True)
 
     def _on_column_select(self, column: MillerColumn, entry: Optional[FileEntry]) -> None:
         """Apply a click now, and wait for a keyboard move onto a row.
@@ -361,12 +437,13 @@ class MillerColumnsView(Gtk.EventBox):
         return False
 
     def _apply_selection(self, column: MillerColumn, entry: Optional[FileEntry]) -> None:
-        """Open, preview, or clear the chain to the right of ``column``.
+        """Open, preview, or preserve the chain to the right of ``column``.
 
         ``focused_index`` follows the directory Nemo should show: the child
-        when a folder opens, otherwise ``column`` itself. The accent and
-        keyboard focus stay where the click left them. Right, Left, and a
-        root change are what move those.
+        when a folder opens, otherwise ``column`` itself. Re-selecting an
+        already-open folder or an already-previewed file keeps the deeper
+        chain and preview intact without rebuilding; selecting anything else
+        prunes deeper columns, updates the strip, and scrolls to the right end.
 
         A path already reported is ignored by ``_notify_active_path``, so
         choosing the folder that is already open does not ask the host again.
@@ -384,31 +461,45 @@ class MillerColumnsView(Gtk.EventBox):
             self._prune_from(index + 1)
             self._unparent_preview()
             self._show_selection_summary(entries)
+            self._queue_scroll("end", wait_layout=True)
         elif entry is not None and entry.is_dir:
             target = os.path.abspath(entry.path)
-            # Re-selecting the folder that is already open must not stack
-            # another column for the same path.
+            # Re-selecting the folder that is already open preserves any deeper
+            # columns and preview instead of tearing down or stacking columns.
             if (
                 index + 1 < len(self.columns)
                 and self.columns[index + 1].directory_path == target
             ):
-                self._prune_from(index + 2)
-                self._unparent_preview()
+                self._queue_scroll("focus")
             else:
                 self._prune_from(index + 1)
                 self._unparent_preview()
                 self._append_column(target)
             active_index = index + 1
+        elif entry is not None and self._is_trailing_file_preview(index, entry):
+            # Already-previewed file at the end of the chain: keep preview intact.
+            self._queue_scroll("end")
         else:
             self._prune_from(index + 1)
             self._unparent_preview()
             if entry is not None:
                 self._show_preview(entry.path)
+                self._queue_scroll("end", wait_layout=True)
+            else:
+                self._queue_scroll("end")
         # Set this after the prune. ``_prune_from`` falls back to the old
         # index when the accent column is gone, and a new index here would
         # paint the accent on the opened column.
         self.focused_index = active_index
         self._notify_active_path()
+
+    def _is_trailing_file_preview(self, index: int, entry: FileEntry) -> bool:
+        """Return True when ``entry`` is already previewed at the end of ``columns``."""
+        return (
+            index == len(self.columns) - 1
+            and self._preview_scroll.get_parent() is self.columns_box
+            and self.preview_pane._path == os.path.abspath(entry.path)
+        )
 
     def _on_nav_right(self, column: MillerColumn, entry: FileEntry) -> None:
         """Enter a folder column from the keyboard (Right or Enter).
@@ -445,7 +536,7 @@ class MillerColumnsView(Gtk.EventBox):
         self._finish_nav_right(child)
 
     def _finish_nav_right(self, child: MillerColumn) -> None:
-        """Select the child's first row once that column has real rows.
+        """Focus ``child`` and preserve or open its selection once loaded.
 
         Runs at once when the listing is already done, or from the child's
         load queue. Destroy clears that queue; the guard covers a callback
@@ -460,7 +551,9 @@ class MillerColumnsView(Gtk.EventBox):
         """
         if self._dead or child._dead or child not in self.columns:
             return
-        if child.get_selected() is None:
+        # Check get_selected_entries() rather than get_selected() so a
+        # preserved multi-selection in child is not replaced by _select_first_real.
+        if not child.get_selected_entries():
             self._suspend_chain = True
             try:
                 entered = child._select_first_real()
@@ -469,17 +562,25 @@ class MillerColumnsView(Gtk.EventBox):
             if not entered:
                 return
         selected = child.get_selected()
-        if selected is not None and not selected.is_dir:
-            self._apply_selection(child, selected)
         child_index = self.columns.index(child)
+        preview_mounted = self._preview_scroll.get_parent() is self.columns_box
+        scroll_end = False
+        if selected is not None and not selected.is_dir:
+            if not self._is_trailing_file_preview(child_index, selected):
+                self._apply_selection(child, selected)
+            scroll_end = True
+        elif child_index == len(self.columns) - 1 and preview_mounted:
+            # Returning Right to the trailing column with a preserved summary
+            # reveals both the column and its preview.
+            scroll_end = True
         self.focused_index = child_index
         self._mark_current_column(child)
         self._notify_active_path()
         self.focus_active_column()
-        self._queue_scroll()
+        self._queue_scroll("end" if scroll_end else "focus")
 
     def _on_nav_left(self, column: MillerColumn) -> None:
-        """_on_nav_left.
+        """Move focus to the parent column without pruning explored columns or preview.
 
         @tags: #scope/navigation #action/bind #scope/widget
         """
@@ -491,16 +592,13 @@ class MillerColumnsView(Gtk.EventBox):
             self._climb_to_parent(column)
             return
         self.focused_index = index - 1
-        # Drop grandchildren of the column we landed on. Its immediate child
-        # stays so the path we just left is still on screen.
-        self._prune_from(self.focused_index + 2)
         self._mark_current_column(self.columns[self.focused_index])
         self._notify_active_path()
         self.focus_active_column()
-        self._queue_scroll()
+        self._queue_scroll("focus")
 
     def _climb_to_parent(self, column: MillerColumn) -> None:
-        """Insert the parent directory as a new left column and highlight the folder left behind.
+        """Insert the parent directory at index 0 while preserving the open chain.
 
         ``select_name`` fires ``on_select``; ``_replay_suspended_select`` raises
         ``_suspend_chain`` so that highlight does not open the child again.
@@ -535,11 +633,10 @@ class MillerColumnsView(Gtk.EventBox):
         else:
             self._replay_suspended_select(parent_column, previous_name)
         self.focused_index = 0
-        self._prune_from(2)
         self._mark_current_column(self.columns[0])
         self._notify_active_path()
         self.focus_active_column()
-        self._queue_scroll()
+        self._queue_scroll("focus", wait_layout=True)
 
     def _replay_suspended_select(self, column: MillerColumn, name: str) -> None:
         """Select ``name`` without letting that selection open another column.
@@ -603,7 +700,7 @@ class MillerColumnsView(Gtk.EventBox):
                 other.set_column_width(width)
 
     def _append_column(self, path: str) -> MillerColumn:
-        """_append_column.
+        """Create and append a column for ``path``, scheduling an end scroll.
 
         @tags: #scope/navigation #action/render #scope/widget
         """
@@ -611,7 +708,7 @@ class MillerColumnsView(Gtk.EventBox):
         self.columns.append(column)
         self.columns_box.pack_start(column, False, False, 0)
         column.show_all()
-        self._queue_scroll()
+        self._queue_scroll("end", wait_layout=True)
         return column
 
     def _prune_from(self, index: int) -> None:
@@ -720,36 +817,100 @@ class MillerColumnsView(Gtk.EventBox):
             self._select_timer = 0
         self._pending = None
 
-    def _queue_scroll(self) -> None:
-        """_queue_scroll.
+    def _has_unallocated_children(self) -> bool:
+        """Return True while any column or mounted preview awaits allocation."""
+        if not self.get_realized():
+            return True
+        for column in self.columns:
+            if column.get_allocation().width <= 1:
+                return True
+        if (
+            self._preview_scroll.get_parent() is self.columns_box
+            and self._preview_scroll.get_allocation().width <= 1
+        ):
+            return True
+        return False
+
+    def _apply_pending_scroll(self, consume: bool = True) -> None:
+        """Execute the queued scroll mode and optionally clear pending state.
+
+        @tags: #scope/widget #action/render
+        """
+        mode = self._pending_scroll
+        if mode is None:
+            return
+        if (
+            self._dead
+            or self._scrolling
+            or self._resizing_column
+            or not self.get_realized()
+        ):
+            return
+        if consume:
+            self._pending_scroll = None
+            self._pending_scroll_wait_layout = False
+        if mode == "end":
+            self._scroll_to_end()
+        elif mode == "focus":
+            target = self._current_column
+            if target not in self.columns:
+                if 0 <= self.focused_index < len(self.columns):
+                    target = self.columns[self.focused_index]
+                else:
+                    target = None
+            if target is not None:
+                self._scroll_column_into_view(target)
+
+    def _queue_scroll(self, mode: str = "end", wait_layout: bool = False) -> None:
+        """Schedule a one-shot viewport scroll (``"end"`` or ``"focus"``).
+
+        Args:
+            mode: ``"end"`` to reveal the right end of the strip, or ``"focus"``
+                to reveal the active column with minimal scrolling.
+            wait_layout: True when following a widget add/insert/mount so the
+                scroll waits for allocation before clearing pending state.
 
         @tags: #scope/widget #action/bind
         """
-        if self._scroll_source or self._dead:
+        if self._dead:
             return
-        self._scroll_source = GLib.idle_add(self._on_scroll_idle)
+        self._pending_scroll = mode
+        if wait_layout:
+            self._pending_scroll_wait_layout = True
+        if not self._scroll_source:
+            self._scroll_source = GLib.idle_add(self._on_scroll_idle)
 
     def _on_scroll_idle(self) -> bool:
-        """_on_scroll_idle.
+        """Apply a queued scroll on idle once layout has settled.
 
         @tags: #scope/widget #action/render #lifecycle/destroy
         """
         self._scroll_source = 0
-        self._scroll_to_end()
+        if self._pending_scroll is None:
+            return False
+        if self._pending_scroll_wait_layout and self._has_unallocated_children():
+            self._apply_pending_scroll(consume=False)
+            return False
+        self._apply_pending_scroll(consume=True)
         return False
 
     def _on_destroy(self, *_args) -> None:
-        """_on_destroy.
+        """Disconnect scroll/resize hooks and cancel pending idle callbacks.
 
         @tags: #scope/widget #lifecycle/destroy
         """
         self._dead = True
         self._cancel_pending()
+        self._pending_scroll = None
+        self._pending_scroll_wait_layout = False
         if self._hscroll_changed_id:
             hadjustment = self.scroller.get_hadjustment()
             if hadjustment is not None:
                 hadjustment.disconnect(self._hscroll_changed_id)
             self._hscroll_changed_id = 0
+        if self._columns_alloc_id:
+            self.columns_box.disconnect(self._columns_alloc_id)
+            self._columns_alloc_id = 0
         if self._scroll_source:
             GLib.source_remove(self._scroll_source)
             self._scroll_source = 0
