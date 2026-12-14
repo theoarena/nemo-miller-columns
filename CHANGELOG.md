@@ -3,6 +3,11 @@
 ## [Latest]
 
 ### Added
+- **Media player:** Selecting a video or audio file opens a paused player. Videos show the Nemo thumbnail when one exists, otherwise the first frame. Both have a seek bar and a circular play/pause control. Nothing autoplays.
+- **PDF preview:** Pages render on a white paper background so black text stays visible on dark themes.
+
+- **Rich preview:** Markdown is formatted in the preview pane. PDFs show the first page (with previous/next). Audio and video show a Play button and start only when you press it. If the optional libraries are not installed, the pane keeps the file icon and metadata.
+- **Folder menu:** Right-click an empty area to open a terminal in that folder, open the folder as root, or create a document from your Templates folder.
 - **Individual column resizing:** Drag the right edge of any column to adjust its width. The separator highlights with the theme accent color on hover, and double-clicking it resets the column back to its default size. Your preferred width is automatically remembered per folder.
 
 ### Improved
