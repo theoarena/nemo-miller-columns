@@ -40,6 +40,18 @@ Type in a column to filter files and folders. Matching ignores case.
 
 ![Miller columns in Nemo: a chain of folders and a preview of the selected file](search-preview.png)
 
+### File previews
+
+Selecting a file shows its metadata and a preview:
+
+- **Images:** scaled thumbnail preview.
+- **Text and source files:** readable text snippet.
+- **Markdown:** formatted document preview.
+- **PDF:** rendered page preview with previous/next navigation (uses Poppler).
+- **Audio and video:** paused media player with a seek bar and play/pause control (uses GStreamer with `gtksink`).
+
+`install.sh` installs the Poppler and GStreamer packages optionally; if they are missing, PDF and media files fall back to their themed icon.
+
 ### Folder preference
 
 Each folder can remember this view. The extension follows Nemo's
