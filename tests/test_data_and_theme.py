@@ -514,6 +514,23 @@ class DataAndThemeTests(unittest.TestCase):
         self.assertIn("padding: 2pt 2pt 72px 2pt;", css)
         self.assertIn(".mc-preview-loading", css)
 
+    def test_list_attributes_avoid_content_sniffing(self):
+        from miller.listing import _LIST_ATTRIBUTES, _METADATA_ATTRIBUTES
+
+        list_attrs = set(_LIST_ATTRIBUTES.split(","))
+        meta_attrs = set(_METADATA_ATTRIBUTES.split(","))
+        self.assertIn("standard::fast-content-type", list_attrs)
+        self.assertNotIn("standard::content-type", list_attrs)
+        self.assertNotIn("standard::icon", list_attrs)
+        self.assertIn("standard::content-type", meta_attrs)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = os.path.join(tmp, "Plain")
+            os.mkdir(folder)
+            info = _file_info("Plain", Gio.FileType.DIRECTORY)
+            entry = _entry_from_info(Gio.File.new_for_path(tmp), info)
+            self.assertTrue(entry.folder_icon_names)
+
     def test_get_file_metadata_preview_and_size(self):
         with tempfile.TemporaryDirectory() as tmp:
             marker = "miller-preview-source\n"

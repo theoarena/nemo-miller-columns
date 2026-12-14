@@ -10,6 +10,7 @@ import os
 import re
 from dataclasses import dataclass
 from datetime import datetime
+from functools import lru_cache
 from typing import Callable, Optional
 
 import gi
@@ -47,8 +48,28 @@ _TEXT_CONTENT_TYPES = frozenset({
     "application/x-zerosize",
 })
 
+# Directory enumeration uses ``standard::fast-content-type`` and omits
+# ``standard::icon``: requesting either ``standard::content-type`` or
+# ``standard::icon`` makes GLib open and sniff every extensionless file on
+# disk. Directories resolve ``standard::icon`` on demand in ``_directory_face``;
+# single-file preview queries ``_METADATA_ATTRIBUTES`` for full MIME sniffing.
 # @tags: #type/constant #scope/file-ops #side-effect/filesystem
 _LIST_ATTRIBUTES = ",".join((
+    "standard::name",
+    "standard::type",
+    "standard::size",
+    "standard::fast-content-type",
+    "time::modified",
+    "time::access",
+    "time::created",
+    "unix::mode",
+    "metadata::custom-icon",
+    "metadata::custom-icon-name",
+    "metadata::emblems",
+))
+
+# @tags: #type/constant #scope/file-ops #side-effect/filesystem
+_METADATA_ATTRIBUTES = ",".join((
     "standard::name",
     "standard::type",
     "standard::size",
@@ -57,7 +78,6 @@ _LIST_ATTRIBUTES = ",".join((
     "time::access",
     "time::created",
     "unix::mode",
-    # Folder color lives in metadata. standard::icon still says "folder".
     "standard::icon",
     "metadata::custom-icon",
     "metadata::custom-icon-name",
@@ -353,7 +373,7 @@ def get_file_metadata(path: str, read_text: bool = True) -> dict:
     """
     abs_path = os.path.abspath(os.path.expanduser(path))
     gfile = Gio.File.new_for_path(abs_path)
-    info = gfile.query_info(_LIST_ATTRIBUTES, Gio.FileQueryInfoFlags.NONE, None)
+    info = gfile.query_info(_METADATA_ATTRIBUTES, Gio.FileQueryInfoFlags.NONE, None)
     name = info.get_name() or os.path.basename(abs_path)
     is_dir = info.get_file_type() == Gio.FileType.DIRECTORY
     content_type = _content_type(info, abs_path)
@@ -425,7 +445,7 @@ def _entry_from_info(directory: Gio.File, info: Gio.FileInfo) -> FileEntry:
     folder_icon_names: tuple[str, ...] = ()
     emblems: tuple[str, ...] = ()
     if is_dir:
-        icon_file, folder_icon_names, emblems = _directory_face(info)
+        icon_file, folder_icon_names, emblems = _directory_face(info, child)
     return FileEntry(
         name=name,
         path=child_path,
@@ -444,7 +464,10 @@ def _entry_from_info(directory: Gio.File, info: Gio.FileInfo) -> FileEntry:
     )
 
 
-def _directory_face(info: Gio.FileInfo) -> tuple[str, tuple[str, ...], tuple[str, ...]]:
+def _directory_face(
+    info: Gio.FileInfo,
+    child: Optional[Gio.File] = None,
+) -> tuple[str, tuple[str, ...], tuple[str, ...]]:
     """Color file, theme names, and emblems for one directory row.
 
     Kept off ``icon_name`` because preview and drag still want
@@ -462,7 +485,21 @@ def _directory_face(info: Gio.FileInfo) -> tuple[str, tuple[str, ...], tuple[str
         names: tuple[str, ...] = ()
     else:
         custom_name = _attribute_string(info, "metadata::custom-icon-name")
-        names = (custom_name,) if custom_name else _plain_icon_names(info)
+        if custom_name:
+            names = (custom_name,)
+        else:
+            names = _plain_icon_names(info)
+            if not names and child is not None:
+                try:
+                    icon_info = child.query_info(
+                        "standard::icon",
+                        Gio.FileQueryInfoFlags.NONE,
+                        None,
+                    )
+                except GLib.Error:
+                    icon_info = None
+                if icon_info is not None:
+                    names = _plain_icon_names(icon_info)
     return icon_file, names, _emblem_names(info)
 
 
@@ -485,6 +522,8 @@ def _plain_icon_names(info: Gio.FileInfo) -> tuple[str, ...]:
 
     @tags: #scope/file-ops #action/read #type/helper #side-effect/pure-function
     """
+    if not info.has_attribute("standard::icon"):
+        return ()
     icon = info.get_icon()
     raw_names: list[str] = []
     if isinstance(icon, Gio.ThemedIcon):
@@ -529,13 +568,17 @@ def _attribute_string(info: Gio.FileInfo, attribute: str) -> str:
 
 
 def _content_type(info: Gio.FileInfo, path: str) -> str:
-    """Resolve MIME type from file info or content sniffing.
+    """Resolve MIME type from file info or filename guess.
 
     @tags: #scope/file-ops #action/read #type/helper
     """
     content_type = info.get_content_type() if info.has_attribute("standard::content-type") else ""
     if content_type:
         return content_type
+    if info.has_attribute("standard::fast-content-type"):
+        fast_type = info.get_attribute_string("standard::fast-content-type") or ""
+        if fast_type:
+            return fast_type
     guessed, _uncertain = Gio.content_type_guess(path or None, None)
     return guessed or "application/octet-stream"
 
@@ -582,6 +625,7 @@ def _mode_bits(info: Gio.FileInfo, path: str) -> int:
     return 0
 
 
+@lru_cache(maxsize=64)
 def _permissions_string(mode: int) -> str:
     """Format mode bits as symbolic permissions plus octal.
 
@@ -597,6 +641,7 @@ def _permissions_string(mode: int) -> str:
     return f"{''.join(characters)} ({format(bits, 'o')})"
 
 
+@lru_cache(maxsize=256)
 def _icon_name(is_dir: bool, content_type: str) -> str:
     """Pick a themed icon name for a directory or file MIME type.
 

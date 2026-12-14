@@ -14,6 +14,7 @@ directory monitor expect ``refresh`` to return only after the list matches disk.
 from __future__ import annotations
 
 import os
+import time
 from typing import Callable, Optional
 
 import gi
@@ -26,9 +27,12 @@ from miller.config import (
     EMBLEM_ICON_SIZE,
     MONITOR_DEBOUNCE_MS,
     ROW_BUILD_CHUNK,
-    ROW_BUILD_INTERVAL_MS,
     ROW_ICON_SIZE,
 )
+
+# Max wall-clock time spent building rows in a single idle tick so input and
+# GTK redraws stay responsive even when a large ListBox slows per-row inserts.
+_ROW_BUILD_BUDGET_S = 0.014
 from miller.data import FileEntry, list_directory, list_directory_async
 from miller.i18n import _, ngettext
 from miller.ui.dnd import attach_drag_and_drop
@@ -841,11 +845,17 @@ class ColumnListMixin:
             return
         if len(entries) <= ROW_BUILD_CHUNK:
             self._clear_list_rows()
-            self._add_row_slice()
+            self._add_row_slice(budget=_ROW_BUILD_BUDGET_S)
             self._pending_entries = []
             self._finish_load()
             return
-        self._load_idle = GLib.timeout_add(ROW_BUILD_INTERVAL_MS, self._add_row_chunk)
+        # Run at DEFAULT_IDLE (lower priority than GDK input and frame-clock
+        # redraws) so the loading row paints first and each slice yields to
+        # user input and painting instead of starving the main loop.
+        self._load_idle = GLib.idle_add(
+            self._add_row_chunk,
+            priority=GLib.PRIORITY_DEFAULT_IDLE,
+        )
 
     def _add_row_chunk(self) -> bool:
         """Add the next slice of rows. Returning true keeps the idle source.
@@ -864,7 +874,7 @@ class ColumnListMixin:
             # The loading row has had a turn to paint. Drop it before the
             # real rows, not in the enumeration callback.
             self._clear_list_rows()
-        self._add_row_slice()
+        self._add_row_slice(budget=_ROW_BUILD_BUDGET_S)
         if self._chunk_index < len(self._pending_entries):
             return True
         self._load_idle = 0
@@ -872,18 +882,23 @@ class ColumnListMixin:
         self._finish_load()
         return False
 
-    def _add_row_slice(self) -> None:
-        """Append up to ``ROW_BUILD_CHUNK`` rows from the pending listing.
+    def _add_row_slice(self, budget: Optional[float] = None) -> None:
+        """Append up to ``ROW_BUILD_CHUNK`` rows, stopping early when ``budget`` expires.
 
         @tags: #scope/widget #action/render #scope/file-ops #type/helper #format/int #scope/shared
         """
         entries = self._pending_entries
-        end = min(self._chunk_index + ROW_BUILD_CHUNK, len(entries))
-        for entry in entries[self._chunk_index:end]:
-            row = self._make_row(entry)
+        limit = min(self._chunk_index + ROW_BUILD_CHUNK, len(entries))
+        deadline = (time.perf_counter() + budget) if budget is not None else None
+        index = self._chunk_index
+        while index < limit:
+            row = self._make_row(entries[index])
             self.listbox.add(row)
             row.show_all()
-        self._chunk_index = end
+            index += 1
+            if deadline is not None and index < limit and time.perf_counter() >= deadline:
+                break
+        self._chunk_index = index
 
     def _finish_load(self) -> None:
         """Show the finished list and run calls that were waiting for rows.
