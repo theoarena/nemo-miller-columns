@@ -502,6 +502,16 @@ class ColumnInputMixin:
         # stays set until the release handler clears it. A drag begin clears
         # the flag itself, because that release never arrives.
         if event.button == 1:
+            if self._press_row is None:
+                # Empty area, including the padding under the last row:
+                # clear the selection and focus the column itself so the
+                # first row is not auto-selected and the scroll stays put.
+                self._selection_from_user = False
+                self._primary_presses = 0
+                self._set_selection([], notify=True)
+                self.set_can_focus(True)
+                self.grab_focus()
+                return True
             self._selection_from_user = True
             self._primary_presses = 1
             # Shift+arrow reads the focused row. A click that only changes

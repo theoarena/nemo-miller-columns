@@ -277,6 +277,10 @@ def _click_row(column, row):
     selection, so the previous rows are cleared without a notify first.
     """
     column.listbox.emit("button-press-event", _button_event(column, row, Gdk.EventType.BUTTON_PRESS))
+    # Rows may be unallocated in the test window, so the press can miss the
+    # row; a real press on a row always sets these.
+    column._selection_from_user = True
+    column._press_row = row
     pump()
     column._suppress_select = True
     try:
@@ -1431,6 +1435,15 @@ class MillerColumnsUiTests(unittest.TestCase):
                 handle.write(b"%PDF-1.4")
             pane = PreviewPane()
             pane.update_file(pdf)
+            # The fake PDF fails in the worker, which restores the icon.
+            self.assertTrue(
+                pump_until(
+                    lambda: any(
+                        child.get_style_context().has_class("mc-preview-tile")
+                        for child in _walk(pane)
+                    )
+                )
+            )
             tiles = [child for child in _walk(pane) if child.get_style_context().has_class("mc-preview-tile")]
             self.assertTrue(tiles)
             self.assertFalse(tiles[0].get_style_context().has_class("mc-preview-tile-accent"))
@@ -1439,6 +1452,15 @@ class MillerColumnsUiTests(unittest.TestCase):
             Gtk.IconInfo.is_symbolic = lambda _info: True
             try:
                 pane.update_file(pdf)
+                # The icon is built when the worker fails, so keep the patch.
+                self.assertTrue(
+                    pump_until(
+                        lambda: any(
+                            child.get_style_context().has_class("mc-preview-tile")
+                            for child in _walk(pane)
+                        )
+                    )
+                )
             finally:
                 Gtk.IconInfo.is_symbolic = original
             tiles = [child for child in _walk(pane) if child.get_style_context().has_class("mc-preview-tile")]
@@ -2290,70 +2312,156 @@ class MillerColumnsUiTests(unittest.TestCase):
             column_module.show_item_properties = original
 
     def test_preview_shell_paints_before_text_arrives_and_drops_stale_results(self):
-        note_started = threading.Event()
-        note_release = threading.Event()
-        old_started = threading.Event()
-        old_release = threading.Event()
-        original = preview_module.load_text_preview
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = {}
+            for name, body in (("note", "hello miller"), ("old", "OLD-TEXT-BODY"), ("new", "NEW-TEXT-BODY")):
+                paths[name] = os.path.join(tmp, f"{name}.txt")
+                with open(paths[name], "w", encoding="utf-8") as handle:
+                    handle.write(body)
 
-        def blocked(path):
-            name = os.path.basename(path)
-            if name == "note.txt":
-                note_started.set()
-                note_release.wait(2)
-                return original(path)
-            if name == "old.txt":
-                old_started.set()
-                old_release.wait(3)
-                return "OLD-TEXT-BODY"
-            return original(path)
+            pane = PreviewPane()
+            pane.update_file(paths["note"])
+            self.assertEqual(pane.get_title(), "note.txt")
+            self.assertEqual(pane.preview_kind, "text")
+            # Shell and loading state paint before any async read finishes.
+            self.assertNotIn("hello miller", "\n".join(_label_texts(pane)))
+            self.assertIn("Loading…", _label_texts(pane))
+            self.assertIn("Size", _label_texts(pane))
+            self.assertTrue(pump_until(lambda: "hello miller" in "\n".join(_label_texts(pane))))
+            self.assertNotIn("Loading…", _label_texts(pane))
 
-        preview_module.load_text_preview = blocked
+            pane.update_file(paths["old"])
+            pane.update_file(paths["new"])
+            self.assertTrue(pump_until(lambda: "NEW-TEXT-BODY" in "\n".join(_label_texts(pane))))
+            pump()
+            time.sleep(0.05)
+            pump()
+            blob = "\n".join(_label_texts(pane))
+            self.assertIn("NEW-TEXT-BODY", blob)
+            self.assertNotIn("OLD-TEXT-BODY", blob)
+            self.assertNotIn("hello miller", blob)
+
+    def test_image_preview_loads_async_with_loading_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "dot.png")
+            with open(path, "wb") as handle:
+                handle.write(_PNG_1X1)
+            pane = PreviewPane()
+            pane.update_file(path)
+            self.assertIn("Loading…", _label_texts(pane))
+            self.assertTrue(
+                pump_until(
+                    lambda: any(
+                        isinstance(child, Gtk.Image) and child.get_pixbuf() is not None
+                        for child in _walk(pane)
+                    )
+                )
+            )
+            self.assertNotIn("Loading…", _label_texts(pane))
+
+    def test_preview_does_not_use_threads(self):
+        import inspect
+
+        self.assertNotIn("threading", inspect.getsource(preview_module))
+
+    def test_video_pause_waits_for_toplevel_window(self):
+        pauses = []
+
+        class FakeBus:
+            def connect(self, signal, callback):
+                self.callback = callback
+
+        class FakePlayback:
+            def __init__(self):
+                self.bus = FakeBus()
+                self.widget = Gtk.Label(label="sink")
+
+            def play(self):
+                pass
+
+            def pause(self):
+                pauses.append(self.widget.get_toplevel())
+
+            def stop(self):
+                pass
+
+            def seek(self, fraction):
+                pass
+
+            def query_times(self):
+                return (0, 0)
+
+        original_open = preview_module.open_playback
+        original_thumb = preview_module.video_thumbnail_path
+        original_gst = preview_support.has_gst_playback
+        preview_module.open_playback = lambda path, kind: FakePlayback()
+        preview_module.video_thumbnail_path = lambda path: None
+        preview_support.has_gst_playback = lambda: True
         try:
             with tempfile.TemporaryDirectory() as tmp:
-                note = os.path.join(tmp, "note.txt")
-                with open(note, "w", encoding="utf-8") as handle:
-                    handle.write("hello miller")
-                old = os.path.join(tmp, "old.txt")
-                with open(old, "w", encoding="utf-8") as handle:
-                    handle.write("old")
-                new = os.path.join(tmp, "new.txt")
-                with open(new, "w", encoding="utf-8") as handle:
-                    handle.write("NEW-TEXT-BODY")
-
+                clip = os.path.join(tmp, "clip.mp4")
+                with open(clip, "wb") as handle:
+                    handle.write(b"ftyp")
                 pane = PreviewPane()
-                pane.update_file(note)
-                self.assertEqual(pane.get_title(), "note.txt")
-                self.assertEqual(pane.preview_kind, "text")
-                self.assertTrue(pump_until(lambda: note_started.is_set(), seconds=1))
-                self.assertNotIn("hello miller", "\n".join(_label_texts(pane)))
-                tiles = [
-                    child
-                    for child in _walk(pane)
-                    if child.get_style_context().has_class("mc-preview-tile")
-                ]
-                self.assertTrue(tiles)
-                self.assertIn("Size", _label_texts(pane))
-                note_release.set()
-
-                pane.update_file(old)
-                self.assertTrue(pump_until(lambda: old_started.is_set(), seconds=1))
-                pane.update_file(new)
-                self.assertTrue(
-                    pump_until(lambda: "NEW-TEXT-BODY" in "\n".join(_label_texts(pane)))
-                )
-                old_release.set()
+                pane.update_file(clip)
+                self.assertEqual(pauses, [])
+                self.assertEqual(pane._video_stack.get_visible_child_name(), "loading")
+                window = Gtk.Window()
+                window.add(pane)
+                window.show_all()
                 pump()
-                time.sleep(0.05)
-                pump()
-                blob = "\n".join(_label_texts(pane))
-                self.assertIn("NEW-TEXT-BODY", blob)
-                self.assertNotIn("OLD-TEXT-BODY", blob)
-                self.assertNotIn("hello miller", blob)
+                self.assertEqual(len(pauses), 1)
+                self.assertIsInstance(pauses[0], Gtk.Window)
+                window.destroy()
         finally:
-            note_release.set()
-            old_release.set()
-            preview_module.load_text_preview = original
+            preview_module.open_playback = original_open
+            preview_module.video_thumbnail_path = original_thumb
+            preview_support.has_gst_playback = original_gst
+
+    def test_left_click_below_last_row_clears_selection_and_focuses_column(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "alpha", "inner"))
+            with open(os.path.join(tmp, "zed.txt"), "w", encoding="utf-8") as handle:
+                handle.write("z")
+            view = self.mount(MillerColumnsView(tmp))
+            column = view.columns[0]
+            _click_row(column, _row_named(column, "alpha"))
+            view.flush_selection()
+            self.assertEqual(len(view.columns), 2)
+            import types
+
+            event = types.SimpleNamespace(
+                button=1, type=Gdk.EventType.BUTTON_PRESS, x=5, y=100000
+            )
+            self.assertTrue(column._on_button_press(column.listbox, event))
+            pump()
+            view.flush_selection()
+            self.assertEqual(column.get_selected_entries(), [])
+            self.assertEqual(len(view.columns), 1)
+            self.assertTrue(column._owns_focus())
+
+    def test_pdf_worker_renders_page_and_reports_failure(self):
+        import subprocess
+        import sys
+
+        worker = preview_module._PDF_WORKER
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = os.path.join(tmp, "bad.pdf")
+            with open(bad, "wb") as handle:
+                handle.write(b"%PDF-nope")
+            result = subprocess.run([sys.executable, worker, bad, "0", "320"], capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertTrue(result.stderr)
+            if preview_support.has_poppler():
+                good = os.path.join(tmp, "good.pdf")
+                surface = cairo.PDFSurface(good, 200, 100)
+                cairo.Context(surface).show_page()
+                surface.finish()
+                result = subprocess.run([sys.executable, worker, good, "5", "320"], capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                header, _sep, png = result.stdout.partition(b"\n")
+                self.assertEqual(header, b"0 1")
+                self.assertTrue(png.startswith(b"\x89PNG"))
 
     def test_missing_capability_keeps_the_icon(self):
         original_poppler = preview_support.has_poppler
@@ -2513,7 +2621,7 @@ class MillerColumnsUiTests(unittest.TestCase):
 
                 preview_module.video_thumbnail_path = lambda path: None
                 pane.update_file(clip)
-                self.assertEqual(pane._video_stack.get_visible_child_name(), "video")
+                self.assertEqual(pane._video_stack.get_visible_child_name(), "loading")
         finally:
             preview_module.open_playback = original_open
             preview_module.video_thumbnail_path = original_thumb

@@ -136,7 +136,7 @@ def build_css() -> str:
 .mc-list {
   background-color: @theme_base_color;
   color: @theme_fg_color;
-  padding: 2pt;
+  padding: 2pt 2pt 72px 2pt;
 }
 
 .mc-row {
@@ -247,6 +247,10 @@ def build_css() -> str:
   border-color: alpha(@theme_fg_color, 0.16);
   padding: 8px;
   font-family: sans;
+}
+
+.mc-preview-loading {
+  color: alpha(@theme_fg_color, 0.55);
 }
 
 .mc-preview-media {

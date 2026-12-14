@@ -507,6 +507,13 @@ class DataAndThemeTests(unittest.TestCase):
         self.assertEqual(entry.folder_icon_names, ())
         self.assertEqual(entry.emblems, ())
 
+    def test_list_has_bottom_padding_for_empty_click_area(self):
+        from miller import theme
+
+        css = getattr(theme, "_CSS_TEMPLATE", None) or open(theme.__file__, encoding="utf-8").read()
+        self.assertIn("padding: 2pt 2pt 72px 2pt;", css)
+        self.assertIn(".mc-preview-loading", css)
+
     def test_get_file_metadata_preview_and_size(self):
         with tempfile.TemporaryDirectory() as tmp:
             marker = "miller-preview-source\n"

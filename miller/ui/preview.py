@@ -22,7 +22,7 @@ from __future__ import annotations
 import io
 import math
 import os
-import threading
+import shutil
 from typing import Optional
 
 import cairo
@@ -59,6 +59,18 @@ MARKDOWN_BYTE_LIMIT = 2 * 1024 * 1024
 # Pages above this size are left as the icon. Rendering them stalls the worker.
 # @tags: #type/constant #scope/file-ops
 PDF_BYTE_LIMIT = 200 * 1024 * 1024
+
+# Chunk size for the async text/Markdown reader.
+# @tags: #type/constant #scope/file-ops
+_READ_CHUNK = 64 * 1024
+
+# Child process that renders one PDF page. Nemo embeds CPython, so
+# ``sys.executable`` is nemo itself; the worker needs a real interpreter.
+# @tags: #type/constant #scope/file-ops
+_PDF_WORKER = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "pdf_worker.py",
+)
 
 # Below this alpha-weighted saturation the icon is a grey glyph. A tint
 # sampled from it would be mud, so the tile uses the theme accent instead.
@@ -278,6 +290,14 @@ def load_text_preview(path: str) -> Optional[str]:
             raw = handle.read(TEXT_BYTE_LIMIT)
     except OSError:
         return None
+    return _decode_text(raw)
+
+
+def _decode_text(raw: bytes) -> str:
+    """Decode bytes and cap them at ``_PREVIEW_LINE_LIMIT`` lines.
+
+    @tags: #scope/file-ops #type/helper #side-effect/pure-function
+    """
     text = raw.decode("utf-8", errors="replace")
     return "".join(text.splitlines(keepends=True)[:_PREVIEW_LINE_LIMIT])
 
@@ -608,6 +628,9 @@ class PreviewPane(Gtk.Box):
         self._play_button = None
         self._video_stack = None
         self._media_kind = ""
+        self._media_spinner = None
+        self._cancellable: Optional[Gio.Cancellable] = None
+        self._pdf_proc: Optional[Gio.Subprocess] = None
 
         self._content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         self._content.get_style_context().add_class("mc-preview-content")
@@ -703,9 +726,11 @@ class PreviewPane(Gtk.Box):
         @tags: #scope/widget #action/clear
         """
         self._generation += 1
+        self._cancel_loads()
         self._stop_playback()
         self._body = None
         self._meta = None
+        self._media_spinner = None
         self._scale = None
         self._elapsed = None
         self._pdf_page = 0
@@ -751,16 +776,16 @@ class PreviewPane(Gtk.Box):
         @tags: #scope/widget #action/render #scope/file-ops
         """
         kind = self._visible_kind(self.preview_kind)
-        if kind == "image":
-            self._body.pack_start(self._image_widget(meta), False, False, 0)
-            return
-        if kind in ("text", "markdown", "pdf"):
-            self._body.pack_start(self._icon_widget(meta), False, False, 0)
-            self._start_rich_load(self._generation, kind, self._path, 0)
+        if kind in ("image", "text", "markdown", "pdf"):
+            self._body.pack_start(self._loading_widget(), False, False, 0)
+            self._start_async_load(kind, 0)
             return
         if kind in ("video", "audio"):
             widget = self._prepare_media(kind)
             self._body.pack_start(widget, False, False, 0)
+            playback = self._playback
+            if playback is not None:
+                self._start_media_preroll(kind, playback)
             return
         self._body.pack_start(self._icon_widget(meta), False, False, 0)
 
@@ -791,52 +816,234 @@ class PreviewPane(Gtk.Box):
             return
         self._replace_body(self._icon_widget(self._meta))
 
-    def _start_rich_load(self, token: int, kind: str, path: str, page: int) -> None:
-        """Read ``kind`` on a worker and apply it only if ``token`` is current.
+    def _loading_widget(self, width: int = TILE_SIZE, height: int = TILE_SIZE) -> Gtk.Widget:
+        """Spinner and "Loading…" label shown until a preview is ready.
+
+        Fixed size so the heading and metadata below do not jump when the
+        real preview replaces it.
+
+        @tags: #scope/widget #action/render #type/widget
+        """
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        box.get_style_context().add_class("mc-preview-loading")
+        box.set_size_request(width, height)
+        box.set_halign(Gtk.Align.CENTER)
+        spinner = Gtk.Spinner()
+        spinner.set_size_request(24, 24)
+        spinner.set_halign(Gtk.Align.CENTER)
+        spinner.set_valign(Gtk.Align.END)
+        spinner.start()
+        label = Gtk.Label(label=_("Loading…"))
+        label.set_halign(Gtk.Align.CENTER)
+        label.set_valign(Gtk.Align.START)
+        box.pack_start(spinner, True, True, 0)
+        box.pack_start(label, True, True, 0)
+        return box
+
+    def _cancel_loads(self) -> None:
+        """Cancel in-flight GIO reads and kill a running PDF worker.
+
+        @tags: #scope/file-ops #action/clear #lifecycle/destroy
+        """
+        cancellable = self._cancellable
+        self._cancellable = None
+        if cancellable is not None:
+            cancellable.cancel()
+        proc = self._pdf_proc
+        self._pdf_proc = None
+        if proc is not None:
+            try:
+                proc.force_exit()
+            except Exception:
+                pass
+
+    def _start_async_load(self, kind: str, page: int) -> None:
+        """Start the GIO-async loader for ``kind``; apply only if still current.
+
+        No Python threads: the Nemo-embedded interpreter holds the GIL
+        while GTK idles, so a worker thread would stall until some other
+        Python code happened to yield.
 
         @tags: #scope/file-ops #action/read #scope/widget #complexity/high
         """
+        self._cancel_loads()
+        token = self._generation
+        cancellable = Gio.Cancellable()
+        self._cancellable = cancellable
+        path = self._path
+        if kind == "pdf":
+            self._start_pdf_load(token, cancellable, path, page)
+        elif kind == "image":
+            self._start_image_load(token, cancellable, path)
+        else:
+            self._start_bytes_load(token, cancellable, kind, path)
 
-        def work() -> None:
-            """Load rich preview bytes off the GTK thread.
+    def _async_failed(self, token: int, error) -> None:
+        """Log a loader failure and put the icon back, if still current.
 
-            @tags: #scope/file-ops #action/read #scope/widget #complexity/high
-            """
-            payload = None
+        @tags: #scope/widget #action/render #scope/file-ops
+        """
+        if token != self._generation or self._body is None:
+            return
+        if isinstance(error, GLib.Error) and error.matches(
+            Gio.io_error_quark(), Gio.IOErrorEnum.CANCELLED
+        ):
+            return
+        print(f"[miller] Preview load failed for {self._path}: {error}")
+        self._show_icon_body()
+
+    def _start_bytes_load(self, token: int, cancellable, kind: str, path: str) -> None:
+        """Read up to the kind's byte limit in chunks, then build the widget.
+
+        @tags: #scope/file-ops #action/read #complexity/high
+        """
+        limit = MARKDOWN_BYTE_LIMIT if kind == "markdown" else TEXT_BYTE_LIMIT
+        chunks: list[bytes] = []
+        total = [0]
+
+        def on_open(gfile, result, _data) -> None:
             try:
-                if kind == "text":
-                    payload = ("text", load_text_preview(path))
-                elif kind == "markdown":
-                    payload = ("markdown", load_markdown_preview(path))
-                elif kind == "pdf":
-                    payload = ("pdf", load_pdf_preview(path, page, IMAGE_FIT_WIDTH))
-            except Exception:
-                payload = None
-            GLib.idle_add(self._apply_rich_load, token, payload)
+                stream = gfile.read_finish(result)
+            except GLib.Error as error:
+                self._async_failed(token, error)
+                return
 
-        threading.Thread(target=work, name="miller-preview", daemon=True).start()
+            def close() -> None:
+                try:
+                    stream.close(None)
+                except GLib.Error:
+                    pass
 
-    def _apply_rich_load(self, token: int, payload) -> bool:
-        """Install a worker result, or drop it when the selection moved.
+            def on_chunk(source, chunk_result, _chunk_data) -> None:
+                try:
+                    data = source.read_bytes_finish(chunk_result).get_data()
+                except GLib.Error as error:
+                    close()
+                    self._async_failed(token, error)
+                    return
+                if data:
+                    chunks.append(bytes(data))
+                    total[0] += len(data)
+                if data and total[0] < limit:
+                    source.read_bytes_async(
+                        min(_READ_CHUNK, limit - total[0]),
+                        GLib.PRIORITY_DEFAULT,
+                        cancellable,
+                        on_chunk,
+                        None,
+                    )
+                    return
+                close()
+                raw = b"".join(chunks)[:limit]
+                try:
+                    if kind == "markdown":
+                        payload = parse_markdown(raw.decode("utf-8", errors="replace"))
+                    else:
+                        payload = _decode_text(raw)
+                except Exception as error:
+                    self._async_failed(token, error)
+                    return
+                self._apply_async(token, kind, payload)
+
+            stream.read_bytes_async(
+                min(_READ_CHUNK, limit), GLib.PRIORITY_DEFAULT, cancellable, on_chunk, None
+            )
+
+        Gio.File.new_for_path(path).read_async(GLib.PRIORITY_DEFAULT, cancellable, on_open, None)
+
+    def _start_image_load(self, token: int, cancellable, path: str) -> None:
+        """Decode and scale the image through GdkPixbuf's async stream API.
+
+        @tags: #scope/file-ops #action/read #action/render #complexity/high
+        """
+
+        def on_open(gfile, result, _data) -> None:
+            try:
+                stream = gfile.read_finish(result)
+            except GLib.Error as error:
+                self._async_failed(token, error)
+                return
+
+            def on_pixbuf(_source, pixbuf_result, _pixbuf_data) -> None:
+                try:
+                    stream.close(None)
+                except GLib.Error:
+                    pass
+                try:
+                    pixbuf = GdkPixbuf.Pixbuf.new_from_stream_finish(pixbuf_result)
+                except GLib.Error as error:
+                    self._async_failed(token, error)
+                    return
+                self._apply_async(token, "image", pixbuf)
+
+            GdkPixbuf.Pixbuf.new_from_stream_at_scale_async(
+                stream, IMAGE_FIT_WIDTH, IMAGE_FIT_HEIGHT, True, cancellable, on_pixbuf, None
+            )
+
+        Gio.File.new_for_path(path).read_async(GLib.PRIORITY_DEFAULT, cancellable, on_open, None)
+
+    def _start_pdf_load(self, token: int, cancellable, path: str, page: int) -> None:
+        """Render one page in ``pdf_worker.py`` and read PNG bytes from stdout.
+
+        @tags: #scope/file-ops #action/read #action/render #complexity/high
+        """
+        interpreter = shutil.which("python3") or "/usr/bin/python3"
+        try:
+            proc = Gio.Subprocess.new(
+                [interpreter, _PDF_WORKER, path, str(int(page)), str(IMAGE_FIT_WIDTH)],
+                Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE,
+            )
+        except GLib.Error as error:
+            self._async_failed(token, error)
+            return
+        self._pdf_proc = proc
+
+        def on_done(source, result, _data) -> None:
+            try:
+                _ok, out, err = source.communicate_finish(result)
+            except GLib.Error as error:
+                self._async_failed(token, error)
+                return
+            if token != self._generation:
+                return
+            self._pdf_proc = None
+            raw = bytes(out.get_data()) if out is not None else b""
+            if source.get_exit_status() != 0 or b"\n" not in raw:
+                message = bytes(err.get_data()).decode("utf-8", "replace").strip() if err else ""
+                self._async_failed(token, message or "worker failed")
+                return
+            header, _sep, png = raw.partition(b"\n")
+            try:
+                index, count = (int(part) for part in header.split())
+            except ValueError as error:
+                self._async_failed(token, error)
+                return
+            self._apply_async(token, "pdf", {"png": png, "page": index, "pages": count})
+
+        proc.communicate_async(None, cancellable, on_done, None)
+
+    def _apply_async(self, token: int, kind: str, data) -> None:
+        """Install a loader result, or drop it when the selection moved.
 
         @tags: #scope/widget #action/render #scope/file-ops #complexity/high
         """
+        if token != self._generation or self._body is None:
+            return
         try:
-            if token != self._generation or self._body is None or not payload:
-                return False
-            kind, data = payload
-            if data is None:
-                return False
             if kind == "text":
-                self._replace_body(self._text_widget(data))
+                widget = self._text_widget(data)
             elif kind == "markdown":
-                self._replace_body(self._markdown_widget(data))
+                widget = self._markdown_widget(data)
+            elif kind == "image":
+                widget = self._image_frame(data, self._meta or {})
             elif kind == "pdf":
                 self._pdf_page = int(data["page"])
-                self._replace_body(self._pdf_widget(data))
-        except Exception:
-            return False
-        return False
+                widget = self._pdf_widget(data)
+            else:
+                return
+            self._replace_body(widget)
+        except Exception as error:
+            self._async_failed(token, error)
 
     def _markdown_widget(self, spans: list) -> Gtk.Widget:
         """Build a read-only text view from parser spans.
@@ -905,7 +1112,8 @@ class PreviewPane(Gtk.Box):
         if not self._path:
             return
         self._generation += 1
-        self._start_rich_load(self._generation, "pdf", self._path, self._pdf_page + delta)
+        self._replace_body(self._loading_widget())
+        self._start_async_load("pdf", self._pdf_page + delta)
 
     def _prepare_media(self, kind: str) -> Gtk.Widget:
         """Open a paused pipeline and build the player chrome.
@@ -924,8 +1132,34 @@ class PreviewPane(Gtk.Box):
         self._playback = playback
         if playback.bus is not None:
             playback.bus.connect("message", self._on_bus_message)
-        playback.pause()
+        # No state change here: gtksink opens its own "Gtk+ Cairo renderer"
+        # window if it reaches PAUSED while its widget has no toplevel.
+        # ``_start_media_preroll`` pauses once the widget is in the window.
         return self._media_widget(kind, playback)
+
+    def _start_media_preroll(self, kind: str, playback: Playback) -> None:
+        """Pause the pipeline, but only once a video widget sits in a window.
+
+        @tags: #scope/widget #action/render #scope/file-ops #complexity/high
+        """
+        widget = playback.widget
+        if kind != "video" or widget is None:
+            playback.pause()
+            return
+        if isinstance(widget.get_toplevel(), Gtk.Window):
+            playback.pause()
+            return
+        handler = [0]
+
+        def on_hierarchy(changed, _previous) -> None:
+            if self._playback is not playback:
+                changed.disconnect(handler[0])
+                return
+            if isinstance(changed.get_toplevel(), Gtk.Window):
+                changed.disconnect(handler[0])
+                playback.pause()
+
+        handler[0] = widget.connect("hierarchy-changed", on_hierarchy)
 
     def _media_widget(self, kind: str, playback: Playback) -> Gtk.Widget:
         """Poster or first frame, then the shared play/scale/clock row.
@@ -941,6 +1175,9 @@ class PreviewPane(Gtk.Box):
             stack.set_homogeneous(True)
             self._video_stack = stack
             thumb = video_thumbnail_path(self._path) if self._path else None
+            loading = self._loading_widget(IMAGE_FIT_WIDTH, IMAGE_FIT_HEIGHT)
+            loading.show_all()
+            stack.add_named(loading, "loading")
             poster = self._poster_widget(thumb)
             video = playback.widget
             if video is None:
@@ -951,7 +1188,7 @@ class PreviewPane(Gtk.Box):
             video.show_all()
             stack.add_named(poster, "poster")
             stack.add_named(video, "video")
-            stack.set_visible_child_name("poster" if thumb else "video")
+            stack.set_visible_child_name("poster" if thumb else "loading")
             frame.pack_start(stack, False, False, 0)
         frame.pack_start(self._media_controls(), False, False, 0)
         return frame
@@ -1004,6 +1241,9 @@ class PreviewPane(Gtk.Box):
         self._scale.connect("button-release-event", self._on_seek_release)
         self._scale.connect("change-value", self._on_seek)
         row.pack_start(self._scale, True, True, 0)
+        self._media_spinner = Gtk.Spinner()
+        self._media_spinner.start()
+        row.pack_start(self._media_spinner, False, False, 0)
         self._elapsed = Gtk.Label(label="0:00 / 0:00")
         self._elapsed.set_halign(Gtk.Align.END)
         self._elapsed.set_valign(Gtk.Align.CENTER)
@@ -1143,6 +1383,7 @@ class PreviewPane(Gtk.Box):
                 Gst.MessageType.ASYNC_DONE,
                 Gst.MessageType.DURATION_CHANGED,
             ):
+                self._media_ready()
                 self._refresh_clock()
                 return
             if message_type == Gst.MessageType.EOS:
@@ -1162,6 +1403,19 @@ class PreviewPane(Gtk.Box):
                 self._refresh_clock()
         except Exception:
             self._fail_playback()
+
+    def _media_ready(self) -> None:
+        """Preroll finished: hide the spinner and reveal the first frame.
+
+        @tags: #scope/widget #action/render #action/toggle
+        """
+        spinner = self._media_spinner
+        if spinner is not None:
+            spinner.stop()
+            spinner.hide()
+        stack = self._video_stack
+        if stack is not None and stack.get_visible_child_name() == "loading":
+            stack.set_visible_child_name("video")
 
     def _fail_playback(self) -> None:
         """Stop the pipeline and show the icon plus the metadata already on screen.
@@ -1185,14 +1439,15 @@ class PreviewPane(Gtk.Box):
         self._playing = False
         self._play_button = None
         self._video_stack = None
+        self._media_spinner = None
         self._media_kind = ""
         if playback is not None:
             stop = getattr(playback, "stop", None)
             if stop is not None:
                 stop()
 
-    def _image_widget(self, meta: dict) -> Gtk.Widget:
-        """_image_widget.
+    def _image_frame(self, pixbuf: Optional[GdkPixbuf.Pixbuf], meta: dict) -> Gtk.Widget:
+        """Frame a decoded, already-scaled pixbuf; a themed icon when None.
 
         @tags: #scope/file-ops #scope/widget #action/render #format/int #scope/shared #type/widget
         """
@@ -1202,12 +1457,8 @@ class PreviewPane(Gtk.Box):
         image = Gtk.Image()
         image.set_halign(Gtk.Align.CENTER)
         try:
-            pixbuf = GdkPixbuf.Pixbuf.new_from_file_at_scale(
-                self._path,
-                IMAGE_FIT_WIDTH,
-                IMAGE_FIT_HEIGHT,
-                True,
-            )
+            if pixbuf is None:
+                raise ValueError("no pixbuf")
             image.set_from_pixbuf(_round_pixbuf(pixbuf, IMAGE_CORNER_RADIUS))
         except (GLib.Error, OSError, Exception):
             # Kind stays "image". The icon is only a stand-in for the pixels.
