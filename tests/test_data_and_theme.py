@@ -883,13 +883,16 @@ class DataAndThemeTests(unittest.TestCase):
             action, uris = parse_gnome_copied_files(payload)
             self.assertEqual(action, "cut")
             self.assertTrue(payload.startswith("cut\n"))
-            self.assertTrue(payload.endswith("\n"))
+            self.assertFalse(payload.endswith("\n"))
             self.assertFalse(payload.endswith("\r\n"))
+            self.assertNotIn("", payload.split("\n"))
             expected = [Gio.File.new_for_path(path).get_uri() for path in paths]
             self.assertEqual(uris, expected)
             self.assertIn("%20", uris[1])
 
             copy_payload = format_gnome_copied_files(paths, cut=False)
+            self.assertFalse(copy_payload.endswith("\n"))
+            self.assertNotIn("", copy_payload.split("\n"))
             copy_action, copy_uris = parse_gnome_copied_files(copy_payload)
             self.assertEqual(copy_action, "copy")
             self.assertEqual(copy_uris, expected)

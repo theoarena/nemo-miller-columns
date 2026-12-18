@@ -35,14 +35,18 @@ def format_gnome_copied_files(paths: list[str], cut: bool = False) -> str:
 
     The first line is the operation because a paste cannot tell a cut from
     a copy using URIs alone. Each following line is a Gio URI. Local paths
-    and URIs are both accepted.
+    and URIs are both accepted. There is no trailing newline: Nemo splits
+    the payload with ``g_strsplit(data, "\\n", 0)`` without dropping empty
+    entries, so a trailing ``\\n`` appends an empty URI that makes Nemo's
+    native copy/move job dereference a null ``GError``.
 
     Args:
         paths: Files to place on the clipboard.
         cut: True for a cut, false for a copy.
 
     Returns:
-        ``copy`` or ``cut``, a newline, the URIs, and a trailing newline.
+        ``copy`` or ``cut`` followed by newline-separated URIs, with no
+        trailing newline.
 
     @tags: #scope/file-ops #action/read #side-effect/clipboard
     """
@@ -50,7 +54,7 @@ def format_gnome_copied_files(paths: list[str], cut: bool = False) -> str:
     lines = [action]
     for path in paths:
         lines.append(_gio_file(path).get_uri())
-    return "\n".join(lines) + "\n"
+    return "\n".join(lines)
 
 
 def parse_gnome_copied_files(payload: str) -> tuple[str, list[str]]:
