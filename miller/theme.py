@@ -122,6 +122,19 @@ def build_css() -> str:
   color: alpha(@theme_fg_color, 0.72);
 }
 
+/* Tune each header action icon's vertical alignment independently with
+   padding-top/padding-bottom. Keep their sum at 4px so the 34px button
+   height and hit target stay unchanged. */
+.mc-column-header .mc-header-btn:nth-child(1) {
+  padding-top: 1px;
+  padding-bottom: 3px;
+}
+
+.mc-column-header .mc-header-btn:nth-child(2) {
+  padding-top: 2px;
+  padding-bottom: 2px;
+}
+
 .mc-header-btn:hover {
   background-color: alpha(@theme_fg_color, 0.08);
   color: @theme_fg_color;

@@ -3949,8 +3949,8 @@ class MillerColumnsUiTests(unittest.TestCase):
             for button in (column.new_folder_button, column.sort_button):
                 self.assertTrue(button.get_visible())
                 alloc = button.get_allocation()
-                self.assertGreater(alloc.width, 1)
-                self.assertGreater(alloc.height, 1)
+                self.assertEqual(alloc.width, 34)
+                self.assertEqual(alloc.height, 34)
 
     def test_header_count_hides_before_title_truncates(self):
         with tempfile.TemporaryDirectory() as tmp:

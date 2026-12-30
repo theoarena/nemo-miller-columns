@@ -979,6 +979,8 @@ class DataAndThemeTests(unittest.TestCase):
             ".mc-sort-popover",
             ".mc-sort-section-label",
             ".mc-sort-option",
+            ".mc-column-header .mc-header-btn:nth-child(1)",
+            ".mc-column-header .mc-header-btn:nth-child(2)",
             ".mc-column-right-margin",
         ):
             self.assertIn(token, css)
@@ -986,6 +988,22 @@ class DataAndThemeTests(unittest.TestCase):
         margin_block = css.split(".mc-column-right-margin {", 1)[1].split("}", 1)[0]
         self.assertNotIn("@theme_base_color", margin_block)
         self.assertIn("background-color: transparent;", margin_block)
+        header_btn_block = css.split(".mc-header-btn {", 1)[1].split("}", 1)[0]
+        for rule in (
+            "min-width: 28px;",
+            "min-height: 28px;",
+            "padding: 2px;",
+            "border-width: 1px;",
+        ):
+            self.assertIn(rule, header_btn_block)
+        for index, top, bottom in ((1, "1px", "3px"), (2, "2px", "2px")):
+            rule = (
+                ".mc-column-header .mc-header-btn:nth-child(%d) {\n" % index
+                + "  padding-top: %s;\n" % top
+                + "  padding-bottom: %s;\n" % bottom
+                + "}"
+            )
+            self.assertIn(rule, css)
         self.assertIn(
             ".mc-rename-entry,\n.mc-rename-entry:focus {",
             css,
