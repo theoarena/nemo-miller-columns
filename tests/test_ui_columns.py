@@ -29,15 +29,18 @@ gi.require_version("Gtk", "3.0")
 gi.require_version("Gst", "1.0")
 from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango
 
+from miller.config import COLUMN_MIN_WIDTH, COLUMN_RIGHT_MARGIN
 from miller.data import FileEntry, get_file_metadata
 from miller.i18n import install, reset
 from miller.ui import MillerColumn, MillerColumnsView, PreviewPane
+from miller.ui.board import _right_margin_width
 from miller.ui.column_list import ColumnListMixin
 from miller.ui import dnd as dnd_module
 from miller.ui.column import BACKGROUND_MENU_LABELS, CONTEXT_MENU_LABELS
 from miller.ui.open_with import build_app_chooser
 from miller.ui.preview import _PREVIEW_METADATA_FIELDS, icon_tint, pack_metadata_rows
 import miller.data as data_module
+import miller.preference as preference_module
 import miller.preview_support as preview_support
 import miller.ui.column as column_module
 import miller.ui.preview as preview_module
@@ -341,9 +344,12 @@ class MillerColumnsUiTests(unittest.TestCase):
         # Never touch the user's real width store.
         self._width_tmp = tempfile.TemporaryDirectory()
         self._old_width_store = data_module.DEFAULT_WIDTH_STORE_PATH
+        self._old_sort_store = data_module.DEFAULT_SORT_STORE_PATH
         self._old_flags = data_module._preference_flags
         data_module.DEFAULT_WIDTH_STORE_PATH = os.path.join(self._width_tmp.name, "widths.json")
+        data_module.DEFAULT_SORT_STORE_PATH = os.path.join(self._width_tmp.name, "sorts.json")
         data_module._preference_flags = lambda ignore, inherit: (False, False)
+        preference_module._reset_caches()
         self.window = Gtk.Window()
         self.window.set_default_size(960, 480)
         self._nemo_saved = {
@@ -373,10 +379,10 @@ class MillerColumnsUiTests(unittest.TestCase):
     def tearDown(self):
         if hasattr(self, "_old_width_store"):
             data_module.DEFAULT_WIDTH_STORE_PATH = self._old_width_store
+            data_module.DEFAULT_SORT_STORE_PATH = self._old_sort_store
             data_module._preference_flags = self._old_flags
             self._width_tmp.cleanup()
-            from miller import preference as _pref
-            _pref._reset_caches()
+            preference_module._reset_caches()
         saved = getattr(self, "_nemo_saved", None)
         if saved is not None:
             for name, value in saved.items():
@@ -3883,6 +3889,682 @@ class MillerColumnsUiTests(unittest.TestCase):
             view.size_allocate(rect)
             pump()
             self.assertAlmostEqual(adjustment.get_value(), 120.0, places=3)
+
+    @staticmethod
+    def _key_event(keyval, string="", state=0):
+        event = Gdk.EventKey.new(Gdk.EventType.KEY_PRESS)
+        event.keyval = keyval
+        event.string = string
+        event.state = state
+        event.time = Gdk.CURRENT_TIME
+        return event
+
+    def _allocate_view(self, view, width, height=480):
+        self.window.resize(width, height)
+        rect = Gdk.Rectangle()
+        rect.x = 0
+        rect.y = 0
+        rect.width = width
+        rect.height = height
+        view.size_allocate(rect)
+        pump()
+
+    def test_header_layout_order_and_min_width_visibility(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sub = os.path.join(tmp, "sub")
+            os.makedirs(sub)
+            with open(os.path.join(tmp, "alpha.txt"), "w", encoding="utf-8") as handle:
+                handle.write("a")
+            view = self.mount(MillerColumnsView(tmp))
+            column = view.columns[0]
+            self.assertEqual(
+                column._header.get_children(),
+                [column.title_label, column.count_label, column._header_actions],
+            )
+            self.assertEqual(
+                column._header_actions.get_children(),
+                [column.new_folder_button, column.sort_button],
+            )
+            self.assertTrue(column.title_label.get_visible())
+            self.assertTrue(column.count_label.get_visible())
+            self.assertTrue(column.new_folder_button.get_visible())
+            self.assertTrue(column.sort_button.get_visible())
+
+            xs = [
+                widget.translate_coordinates(column._header, 0, 0)[0]
+                for widget in (
+                    column.title_label,
+                    column.count_label,
+                    column.new_folder_button,
+                    column.sort_button,
+                )
+            ]
+            self.assertEqual(xs, sorted(xs))
+            self.assertLess(xs[0], xs[1])
+            self.assertLess(xs[1], xs[2])
+            self.assertLess(xs[2], xs[3])
+
+            column.set_column_width(COLUMN_MIN_WIDTH)
+            self._allocate_view(view, 960)
+            for button in (column.new_folder_button, column.sort_button):
+                self.assertTrue(button.get_visible())
+                alloc = button.get_allocation()
+                self.assertGreater(alloc.width, 1)
+                self.assertGreater(alloc.height, 1)
+
+    def test_header_count_hides_before_title_truncates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            long_dir = os.path.join(tmp, "Very Long Folder Name Example")
+            os.makedirs(long_dir)
+            for index in range(12):
+                with open(os.path.join(long_dir, f"f{index:02d}.txt"), "w", encoding="utf-8") as handle:
+                    handle.write("x")
+            view = self.mount(MillerColumnsView(long_dir))
+            column = view.columns[0]
+            self.assertEqual(column.title_label.get_ellipsize(), Pango.EllipsizeMode.END)
+            self.assertTrue(column.title_label.get_single_line_mode())
+
+            col_ctx = column.get_style_context()
+            col_border = col_ctx.get_border(col_ctx.get_state())
+            hdr_ctx = column._header.get_style_context()
+            hdr_state = hdr_ctx.get_state()
+            hdr_pad = hdr_ctx.get_padding(hdr_state)
+            hdr_border = hdr_ctx.get_border(hdr_state)
+            chrome = (
+                col_border.left
+                + col_border.right
+                + hdr_pad.left
+                + hdr_pad.right
+                + hdr_border.left
+                + hdr_border.right
+            )
+            title_nat = column.title_label.create_pango_layout(column.title_label.get_text()).get_pixel_size()[0]
+            count_nat = column.count_label.create_pango_layout(column.count_label.get_text()).get_pixel_size()[0]
+            actions_nat = column._header_actions.get_preferred_width()[1]
+            spacing = column._header.get_spacing()
+            count_threshold = chrome + title_nat + count_nat + actions_nat + 2 * spacing
+            title_threshold = chrome + title_nat + actions_nat + spacing
+
+            wide = min(600, max(480, count_threshold + 16))
+            column.set_column_width(wide)
+            self._allocate_view(view, 960)
+            self.assertTrue(column.count_label.get_visible())
+
+            # Just below the count threshold, count hides while the title still fits untruncated.
+            mid = max(COLUMN_MIN_WIDTH, count_threshold - 4)
+            self.assertGreaterEqual(mid, title_threshold)
+            column.set_column_width(mid)
+            self._allocate_view(view, 960)
+            self.assertFalse(column.count_label.get_visible())
+            self.assertTrue(column.new_folder_button.get_visible())
+            self.assertTrue(column.sort_button.get_visible())
+            self.assertGreaterEqual(column.title_label.get_allocation().width, title_nat)
+
+            column.set_column_width(COLUMN_MIN_WIDTH)
+            self._allocate_view(view, 960)
+            self.assertFalse(column.count_label.get_visible())
+            self.assertTrue(column.new_folder_button.get_visible())
+            self.assertTrue(column.sort_button.get_visible())
+
+            column.set_column_width(wide)
+            self._allocate_view(view, 960)
+            self.assertTrue(column.count_label.get_visible())
+
+    def test_header_new_folder_button_creates_disambiguates_and_renames(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "New Folder"))
+            view = self.mount(MillerColumnsView(tmp))
+            column = view.columns[0]
+            self.assertTrue(column.new_folder_button.get_sensitive())
+            column.new_folder_button.clicked()
+            pump()
+            expected = os.path.join(tmp, "New Folder 2")
+            self.assertTrue(os.path.isdir(expected))
+            self.assertEqual(column.get_selected().name, "New Folder 2")
+            row = _row_named(column, "New Folder 2")
+            rename = getattr(row, "rename_widget", None)
+            self.assertIsNotNone(rename)
+            self.assertEqual(tuple(rename.get_selection_bounds()), (0, len("New Folder 2")))
+            column._end_rename_widget()
+
+            # Blank-area context menu keeps the exact "New Folder" item.
+            self.assertIn("New Folder", BACKGROUND_MENU_LABELS)
+            menu = column._build_context_menu(background=True)
+            self.assertIn("New Folder", _menu_outline(menu))
+
+            install(languages=["pt"])
+            try:
+                pt_dir = os.path.join(tmp, "pt-folder")
+                os.makedirs(pt_dir)
+                pt_view = self.mount(MillerColumnsView(pt_dir))
+                pt_col = pt_view.columns[0]
+                pt_col.new_folder_button.clicked()
+                pump()
+                self.assertTrue(os.path.isdir(os.path.join(pt_dir, "Nova Pasta")))
+                self.assertEqual(pt_col.get_selected().name, "Nova Pasta")
+                pt_row = _row_named(pt_col, "Nova Pasta")
+                pt_rename = getattr(pt_row, "rename_widget", None)
+                self.assertIsNotNone(pt_rename)
+                self.assertEqual(tuple(pt_rename.get_selection_bounds()), (0, len("Nova Pasta")))
+                pt_col._end_rename_widget()
+            finally:
+                reset()
+
+    def test_header_new_folder_button_disabled_on_read_only_folder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ro_dir = os.path.join(tmp, "readonly")
+            os.makedirs(ro_dir)
+            os.chmod(ro_dir, 0o555)
+            try:
+                view = self.mount(MillerColumnsView(ro_dir))
+                column = view.columns[0]
+                self.assertFalse(column.new_folder_button.get_sensitive())
+                self.assertEqual(column.new_folder_button.get_tooltip_text(), "Folder is read-only")
+                self.assertEqual(
+                    column.new_folder_button.get_accessible().get_description(),
+                    "Folder is read-only",
+                )
+                column._on_new_folder_clicked(column.new_folder_button)
+                column.new_folder_button.clicked()
+                pump()
+                self.assertEqual(os.listdir(ro_dir), [])
+            finally:
+                os.chmod(ro_dir, 0o755)
+
+    def test_sort_button_icon_tooltip_and_localization(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            view = self.mount(MillerColumnsView(tmp))
+            column = view.columns[0]
+            self.assertEqual(column.get_sort(), ("name", "asc"))
+            self.assertEqual(column._sort_icon.get_icon_name().icon_name, "view-sort-ascending-symbolic")
+            self.assertEqual(column.sort_button.get_tooltip_text(), "Sort: Name, ascending")
+            self.assertEqual(column.sort_button.get_accessible().get_name(), "Sort: Name, ascending")
+
+            column.set_sort("modified", "desc")
+            self.assertEqual(column._sort_icon.get_icon_name().icon_name, "view-sort-descending-symbolic")
+            self.assertEqual(column.sort_button.get_tooltip_text(), "Sort: Modified, descending")
+            self.assertEqual(column.sort_button.get_accessible().get_name(), "Sort: Modified, descending")
+
+            column.set_sort("size", "asc")
+            self.assertEqual(column._sort_icon.get_icon_name().icon_name, "view-sort-ascending-symbolic")
+            self.assertEqual(column.sort_button.get_tooltip_text(), "Sort: Size, ascending")
+
+            column.set_sort("type", "desc")
+            self.assertEqual(column._sort_icon.get_icon_name().icon_name, "view-sort-descending-symbolic")
+            self.assertEqual(column.sort_button.get_tooltip_text(), "Sort: Type, descending")
+
+            install(languages=["pt"])
+            try:
+                ro_pt = os.path.join(tmp, "ro_pt")
+                os.makedirs(ro_pt)
+                os.chmod(ro_pt, 0o555)
+                try:
+                    pt_view = self.mount(MillerColumnsView(ro_pt))
+                    pt_col = pt_view.columns[0]
+                    self.assertEqual(pt_col.sort_button.get_tooltip_text(), "Ordenar: Nome, crescente")
+                    self.assertEqual(pt_col.sort_button.get_accessible().get_name(), "Ordenar: Nome, crescente")
+                    self.assertEqual(pt_col.new_folder_button.get_tooltip_text(), "A pasta é somente leitura")
+                    self.assertEqual(pt_col.sort_popover.criterion_buttons["modified"].get_property("text"), "Modificado")
+                    self.assertEqual(pt_col.sort_popover.criterion_buttons["size"].get_property("text"), "Tamanho")
+                    self.assertEqual(pt_col.sort_popover.criterion_buttons["type"].get_property("text"), "Tipo")
+                    self.assertEqual(pt_col.sort_popover.direction_buttons["asc"].get_property("text"), "Crescente")
+                    self.assertEqual(pt_col.sort_popover.direction_buttons["desc"].get_property("text"), "Decrescente")
+                finally:
+                    os.chmod(ro_pt, 0o755)
+            finally:
+                reset()
+
+            install(languages=["it"])
+            try:
+                ro_it = os.path.join(tmp, "ro_it")
+                os.makedirs(ro_it)
+                os.chmod(ro_it, 0o555)
+                try:
+                    it_view = self.mount(MillerColumnsView(ro_it))
+                    it_col = it_view.columns[0]
+                    self.assertEqual(it_col.sort_button.get_tooltip_text(), "Ordina: Nome, crescente")
+                    self.assertEqual(it_col.sort_button.get_accessible().get_name(), "Ordina: Nome, crescente")
+                    self.assertEqual(it_col.new_folder_button.get_tooltip_text(), "La cartella è di sola lettura")
+                    self.assertEqual(it_col.sort_popover.criterion_buttons["modified"].get_property("text"), "Modificato")
+                    self.assertEqual(it_col.sort_popover.criterion_buttons["size"].get_property("text"), "Dimensione")
+                    self.assertEqual(it_col.sort_popover.criterion_buttons["type"].get_property("text"), "Tipo")
+                    self.assertEqual(it_col.sort_popover.direction_buttons["asc"].get_property("text"), "Crescente")
+                    self.assertEqual(it_col.sort_popover.direction_buttons["desc"].get_property("text"), "Decrescente")
+                finally:
+                    os.chmod(ro_it, 0o755)
+            finally:
+                reset()
+
+    def test_sort_popover_radios_stay_open_and_keyboard_navigation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in ("alpha.txt", "beta.txt", "gamma.txt"):
+                with open(os.path.join(tmp, name), "w", encoding="utf-8") as handle:
+                    handle.write(name)
+            view = self.mount(MillerColumnsView(tmp))
+            column = view.columns[0]
+            popover = column.sort_popover
+            self.assertIsInstance(popover, Gtk.Popover)
+            self.assertEqual(popover.get_constrain_to(), Gtk.PopoverConstraint.WINDOW)
+            self.assertEqual(list(popover.criterion_buttons), ["name", "modified", "size", "type"])
+            self.assertEqual(list(popover.direction_buttons), ["asc", "desc"])
+            self.assertEqual(len(popover.option_buttons), 6)
+            for button in popover.option_buttons:
+                self.assertEqual(button.get_property("role"), Gtk.ButtonRole.RADIO)
+                self.assertTrue(button.get_accessible().get_name())
+
+            column.sort_button.set_active(True)
+            pump()
+            self.assertTrue(popover.get_visible())
+            self.assertTrue(popover.criterion_buttons["name"].get_property("active"))
+            self.assertTrue(popover.direction_buttons["asc"].get_property("active"))
+            self.assertFalse(popover.criterion_buttons["modified"].get_property("active"))
+            self.assertFalse(popover.direction_buttons["desc"].get_property("active"))
+
+            # Picking direction applies live AND keeps popover open.
+            popover.direction_buttons["desc"].emit("clicked")
+            pump()
+            self.assertEqual(column.get_sort(), ("name", "desc"))
+            self.assertEqual(_entry_names(column), ["gamma.txt", "beta.txt", "alpha.txt"])
+            self.assertTrue(popover.get_visible())
+            self.assertTrue(column.sort_button.get_active())
+            self.assertTrue(popover.direction_buttons["desc"].get_property("active"))
+
+            # Picking criterion applies live AND keeps popover open.
+            popover.criterion_buttons["size"].emit("clicked")
+            pump()
+            self.assertEqual(column.get_sort(), ("size", "desc"))
+            self.assertTrue(popover.get_visible())
+            self.assertTrue(popover.criterion_buttons["size"].get_property("active"))
+
+            # Toggling sort_button off closes popover.
+            column.sort_button.set_active(False)
+            pump()
+            self.assertFalse(popover.get_visible())
+
+            # Reopen and test Up/Down wrapping, Home/End, and Escape.
+            column.sort_button.set_active(True)
+            pump()
+            options = popover.option_buttons
+            options[0].grab_focus()
+            pump()
+            self.assertIs(self.window.get_focus(), options[0])
+            for expected_idx in (1, 2, 3, 4, 5, 0):
+                self.assertTrue(popover.emit("key-press-event", self._key_event(Gdk.KEY_Down)))
+                pump()
+                self.assertIs(self.window.get_focus(), options[expected_idx])
+            self.assertTrue(popover.emit("key-press-event", self._key_event(Gdk.KEY_Up)))
+            pump()
+            self.assertIs(self.window.get_focus(), options[5])
+            self.assertTrue(popover.emit("key-press-event", self._key_event(Gdk.KEY_Home)))
+            pump()
+            self.assertIs(self.window.get_focus(), options[0])
+            self.assertTrue(popover.emit("key-press-event", self._key_event(Gdk.KEY_End)))
+            pump()
+            self.assertIs(self.window.get_focus(), options[-1])
+
+            self.assertTrue(popover.emit("key-press-event", self._key_event(Gdk.KEY_Escape)))
+            pump()
+            self.assertFalse(popover.get_visible())
+            self.assertFalse(column.sort_button.get_active())
+            self.assertIs(self.window.get_focus(), column.sort_button)
+
+    def test_header_and_popover_keyboard_isolation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "alpha.txt"), "w", encoding="utf-8") as handle:
+                handle.write("alpha")
+            view = self.mount(MillerColumnsView(tmp))
+            column = view.columns[0]
+            column.select_name("alpha.txt")
+            view.flush_selection()
+            keys = (
+                self._key_event(Gdk.KEY_space, " "),
+                self._key_event(Gdk.KEY_Return),
+                self._key_event(Gdk.KEY_a, "a"),
+            )
+
+            # Active sort popover isolates column key handling.
+            column.sort_button.set_active(True)
+            pump()
+            for event in keys:
+                self.assertFalse(column._on_key_press(column.listbox, event))
+            self.assertEqual(column._search_query, "")
+            column.sort_button.set_active(False)
+            pump()
+
+            # Focused header buttons isolate column key handling.
+            for button in (column.new_folder_button, column.sort_button):
+                button.grab_focus()
+                pump()
+                self.assertIs(self.window.get_focus(), button)
+                for event in keys:
+                    self.assertFalse(column._on_key_press(column.listbox, event))
+                self.assertEqual(column._search_query, "")
+
+    def test_live_resort_preserves_selection_preview_and_chain(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder_a = os.path.join(tmp, "A")
+            folder_b = os.path.join(folder_a, "B")
+            os.makedirs(folder_b)
+            os.makedirs(os.path.join(tmp, "Z"))
+            target_file = os.path.join(folder_b, "note.txt")
+            with open(target_file, "w", encoding="utf-8") as handle:
+                handle.write("keep me")
+            with open(os.path.join(tmp, "alpha.txt"), "w", encoding="utf-8") as handle:
+                handle.write("a")
+            with open(os.path.join(tmp, "omega.txt"), "w", encoding="utf-8") as handle:
+                handle.write("o")
+
+            calls = []
+            view = self.mount(MillerColumnsView(tmp, on_active_path_changed=calls.append))
+            view.columns[0].select_name("A")
+            view.flush_selection()
+            wait_loaded(view.columns[1])
+            view.columns[1].select_name("B")
+            view.flush_selection()
+            wait_loaded(view.columns[2])
+            view.columns[2].select_name("note.txt")
+            view.flush_selection()
+            pump()
+
+            before_columns = list(view.columns)
+            before_focused = view.focused_index
+            before_calls = len(calls)
+            update_calls = []
+            real_update = view.preview_pane.update_file
+            view.preview_pane.update_file = lambda path: (update_calls.append(path), real_update(path))
+            try:
+                view.columns[0].set_sort("name", "desc")
+                pump()
+            finally:
+                view.preview_pane.update_file = real_update
+
+            self.assertEqual(_entry_names(view.columns[0]), ["Z", "A", "omega.txt", "alpha.txt"])
+            self.assertEqual(list(view.columns), before_columns)
+            self.assertEqual(view.focused_index, before_focused)
+            self.assertEqual(len(calls), before_calls)
+            self.assertEqual(update_calls, [])
+            self.assertEqual(view.preview_pane._path, os.path.abspath(target_file))
+            self.assertEqual(view.preview_pane.get_title(), "note.txt")
+            self.assertEqual(view.columns[0].get_selected().name, "A")
+
+            # Multi-selection preserved without notifying or dropping rows.
+            col = view.columns[0]
+            col._set_selection(
+                [_row_named(col, "alpha.txt"), _row_named(col, "omega.txt")],
+                notify=True,
+            )
+            pump()
+            multi_calls = len(calls)
+            col.set_sort("name", "asc")
+            pump()
+            self.assertEqual(
+                [entry.name for entry in col.get_selected_entries()],
+                ["alpha.txt", "omega.txt"],
+            )
+            self.assertEqual(len(calls), multi_calls)
+
+    def test_live_resort_scrolls_selected_row_into_view(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for index in range(30):
+                with open(os.path.join(tmp, f"f{index:02d}.txt"), "w", encoding="utf-8") as handle:
+                    handle.write("x")
+            view = self.mount(MillerColumnsView(tmp))
+            self._allocate_view(view, 500, height=220)
+            column = view.columns[0]
+            column.select_name("f00.txt")
+            view.flush_selection()
+            pump()
+
+            vadj = column.list_scroll.get_vadjustment()
+            self.assertGreater(vadj.get_upper(), vadj.get_page_size())
+            column.set_sort("name", "desc")
+            self._allocate_view(view, 500, height=220)
+            pump()
+            row = _row_named(column, "f00.txt")
+            coords = row.translate_coordinates(column.listbox, 0, 0)
+            alloc = row.get_allocation()
+            self.assertIsNotNone(coords)
+            self.assertGreater(vadj.get_value(), 0.0)
+            self.assertGreaterEqual(coords[1], vadj.get_value() - 1.0)
+            self.assertLessEqual(coords[1] + alloc.height, vadj.get_value() + vadj.get_page_size() + 1.0)
+
+            column.set_sort("name", "asc")
+            self._allocate_view(view, 500, height=220)
+            pump()
+            coords = row.translate_coordinates(column.listbox, 0, 0)
+            alloc = row.get_allocation()
+            self.assertGreaterEqual(coords[1], vadj.get_value() - 1.0)
+            self.assertLessEqual(coords[1] + alloc.height, vadj.get_value() + vadj.get_page_size() + 1.0)
+
+    def test_sort_survives_filter_reload_and_rename(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in ("alpha.txt", "apricot.txt", "beta.txt", "zeta.txt"):
+                with open(os.path.join(tmp, name), "w", encoding="utf-8") as handle:
+                    handle.write(name)
+            view = self.mount(MillerColumnsView(tmp))
+            column = view.columns[0]
+            column.set_sort("name", "desc")
+            pump()
+            column._set_search_query("a")
+            pump()
+            self.assertEqual(_visible_names(column), ["apricot.txt", "alpha.txt"])
+            column._set_search_query("")
+            pump()
+            self.assertEqual(_visible_names(column), ["zeta.txt", "beta.txt", "apricot.txt", "alpha.txt"])
+
+            column.select_name("beta.txt")
+            view.flush_selection()
+            column._reload_keeping_selection()
+            pump()
+            self.assertEqual(_entry_names(column), ["zeta.txt", "beta.txt", "apricot.txt", "alpha.txt"])
+            self.assertEqual(column.get_selected().name, "beta.txt")
+
+            column.commit_rename("mu.txt")
+            pump()
+            self.assertEqual(_entry_names(column), ["zeta.txt", "mu.txt", "apricot.txt", "alpha.txt"])
+            self.assertEqual(column.get_selected().name, "mu.txt")
+
+    def test_sort_persistence_independence_and_mirroring(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder_a = os.path.join(tmp, "A")
+            folder_b = os.path.join(tmp, "B")
+            os.makedirs(folder_a)
+            os.makedirs(folder_b)
+            for name in ("one.txt", "two.txt"):
+                with open(os.path.join(folder_a, name), "w", encoding="utf-8") as handle:
+                    handle.write(name)
+                with open(os.path.join(folder_b, name), "w", encoding="utf-8") as handle:
+                    handle.write(name)
+
+            view = self.mount(MillerColumnsView(tmp))
+            self.assertEqual(view.columns[0].get_sort(), ("name", "asc"))
+            view.columns[0].select_name("A")
+            view.flush_selection()
+            wait_loaded(view.columns[1])
+            col_a = view.columns[1]
+            self.assertEqual(col_a.get_sort(), ("name", "asc"))
+            col_a.set_sort("modified", "desc")
+            pump()
+
+            # Resize preserves sort.
+            self._drag(col_a, 80)
+            self.assertEqual(col_a.get_sort(), ("modified", "desc"))
+
+            # Close/reopen via sibling folder leaves B independent and restores A.
+            view.columns[0].select_name("B")
+            view.flush_selection()
+            wait_loaded(view.columns[1])
+            self.assertEqual(view.columns[1].get_sort(), ("name", "asc"))
+            view.columns[0].select_name("A")
+            view.flush_selection()
+            wait_loaded(view.columns[1])
+            self.assertEqual(view.columns[1].get_sort(), ("modified", "desc"))
+
+            # Navigate away and back.
+            view.set_root_path(folder_b)
+            wait_loaded(view.columns[0])
+            self.assertEqual(view.columns[0].get_sort(), ("name", "asc"))
+            view.set_root_path(folder_a)
+            wait_loaded(view.columns[0])
+            self.assertEqual(view.columns[0].get_sort(), ("modified", "desc"))
+
+            # Second view (multi-tab simulation).
+            other = MillerColumnsView(folder_a)
+            try:
+                wait_loaded(other.columns[0])
+                self.assertEqual(other.columns[0].get_sort(), ("modified", "desc"))
+            finally:
+                other.destroy()
+
+            # Live mirroring across simultaneously open columns for the same folder.
+            mirror_col = view._make_column(folder_a)
+            view.columns.append(mirror_col)
+            try:
+                wait_loaded(mirror_col)
+                view.columns[0].set_sort("size", "asc")
+                pump()
+                self.assertEqual(mirror_col.get_sort(), ("size", "asc"))
+            finally:
+                view.columns.remove(mirror_col)
+                mirror_col.destroy()
+
+            # Cache reset simulates Nemo restart.
+            preference_module._reset_caches()
+            restarted = self.mount(MillerColumnsView(folder_a))
+            self.assertEqual(restarted.columns[0].get_sort(), ("size", "asc"))
+            self.assertEqual(data_module.resolve_column_sort(folder_b), ("name", "asc"))
+
+    def test_right_margin_width_helper(self):
+        self.assertEqual(_right_margin_width(240, 500, preview_open=True), 0)
+        self.assertEqual(_right_margin_width(500, 300, preview_open=True), 0)
+        self.assertEqual(_right_margin_width(0, 500, preview_open=False), 0)
+        self.assertEqual(_right_margin_width(-10, 500, preview_open=False), 0)
+        self.assertEqual(_right_margin_width(240, 0, preview_open=False), COLUMN_RIGHT_MARGIN)
+        self.assertEqual(_right_margin_width(240, 252, preview_open=False), COLUMN_RIGHT_MARGIN)
+        self.assertEqual(_right_margin_width(240, 500, preview_open=False), COLUMN_RIGHT_MARGIN)
+        self.assertEqual(_right_margin_width(240, 240, preview_open=False), 0)
+        self.assertEqual(_right_margin_width(240, 245, preview_open=False), 5)
+        self.assertEqual(_right_margin_width(240, 251, preview_open=False), 11)
+        self.assertEqual(_right_margin_width(500, 300, preview_open=False), COLUMN_RIGHT_MARGIN)
+
+    def test_right_margin_lifecycle_and_preview_toggle(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder_a = os.path.join(tmp, "A")
+            folder_b = os.path.join(folder_a, "B")
+            folder_c = os.path.join(tmp, "C")
+            os.makedirs(folder_b)
+            os.makedirs(folder_c)
+            for name in ("f1.txt", "f2.txt"):
+                with open(os.path.join(tmp, name), "w", encoding="utf-8") as handle:
+                    handle.write(name)
+            view = self.mount(MillerColumnsView(tmp))
+            margin = view._right_margin
+            self.assertFalse(margin.get_can_focus())
+            self.assertEqual(view.columns[0].get_column_width(), 240)
+            self.assertIs(view.columns_box.get_children()[-1], margin)
+            self.assertTrue(margin.get_visible())
+            self.assertEqual(margin.get_preferred_width()[1], COLUMN_RIGHT_MARGIN)
+            self.assertEqual(margin.get_allocation().width, COLUMN_RIGHT_MARGIN)
+            self.assertTrue(view.columns[0].get_style_context().has_class("mc-column-last"))
+
+            # Append A then B: margin and mc-column-last stay strictly at the end.
+            view.columns[0].select_name("A")
+            view.flush_selection()
+            wait_loaded(view.columns[1])
+            pump()
+            self.assertEqual(view.columns_box.get_children(), [view.columns[0], view.columns[1], margin])
+            self.assertFalse(view.columns[0].get_style_context().has_class("mc-column-last"))
+            self.assertTrue(view.columns[1].get_style_context().has_class("mc-column-last"))
+
+            view.columns[1].select_name("B")
+            view.flush_selection()
+            wait_loaded(view.columns[2])
+            pump()
+            self.assertEqual(
+                view.columns_box.get_children(),
+                [view.columns[0], view.columns[1], view.columns[2], margin],
+            )
+            self.assertFalse(view.columns[0].get_style_context().has_class("mc-column-last"))
+            self.assertFalse(view.columns[1].get_style_context().has_class("mc-column-last"))
+            self.assertTrue(view.columns[2].get_style_context().has_class("mc-column-last"))
+
+            # Prune by selecting sibling C.
+            view.columns[0].select_name("C")
+            view.flush_selection()
+            wait_loaded(view.columns[1])
+            pump()
+            self.assertEqual(view.columns_box.get_children(), [view.columns[0], view.columns[1], margin])
+            self.assertFalse(view.columns[0].get_style_context().has_class("mc-column-last"))
+            self.assertTrue(view.columns[1].get_style_context().has_class("mc-column-last"))
+
+            # File preview removes margin and clears mc-column-last.
+            view.columns[0].select_name("f1.txt")
+            view.flush_selection()
+            pump()
+            self.assertIsNone(margin.get_parent())
+            self.assertFalse(margin.get_visible())
+            self.assertFalse(any(c.get_style_context().has_class("mc-column-last") for c in view.columns))
+
+            # Closing preview restores margin.
+            view.columns[0].select_name("C")
+            view.flush_selection()
+            wait_loaded(view.columns[1])
+            pump()
+            self.assertIs(view.columns_box.get_children()[-1], margin)
+            self.assertTrue(margin.get_visible())
+            self.assertTrue(view.columns[-1].get_style_context().has_class("mc-column-last"))
+
+            # Multi-selection summary also removes margin and clears mc-column-last.
+            col0 = view.columns[0]
+            col0._set_selection(
+                [_row_named(col0, "f1.txt"), _row_named(col0, "f2.txt")],
+                notify=True,
+            )
+            pump()
+            self.assertIsNone(margin.get_parent())
+            self.assertFalse(margin.get_visible())
+            self.assertFalse(any(c.get_style_context().has_class("mc-column-last") for c in view.columns))
+
+            # Clearing preview back to folder restores margin.
+            col0.select_name("C")
+            view.flush_selection()
+            wait_loaded(view.columns[1])
+            pump()
+            self.assertIs(view.columns_box.get_children()[-1], margin)
+            self.assertTrue(margin.get_visible())
+
+    def test_right_margin_horizontal_scroll_behavior(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a = os.path.join(tmp, "A")
+            b = os.path.join(a, "B")
+            os.makedirs(b)
+            view = self.mount(MillerColumnsView(tmp))
+            view.columns[0].select_name("A")
+            view.flush_selection()
+            wait_loaded(view.columns[1])
+            hadj = view.scroller.get_hadjustment()
+            margin = view._right_margin
+
+            # Exact fit (480px for two 240px columns): margin compresses without forcing scrollbar.
+            self._allocate_view(view, 480)
+            self.assertLessEqual(hadj.get_upper(), hadj.get_page_size())
+            self.assertLessEqual(margin.get_allocation().width, 1)
+
+            # Partial slack (+5px): margin shrinks to slack and does not force scrollbar.
+            self._allocate_view(view, 485)
+            self.assertLessEqual(hadj.get_upper(), hadj.get_page_size())
+            self.assertIs(margin.get_parent(), view.columns_box)
+            self.assertEqual(margin.get_allocation().width, 5)
+
+            # Overflow (three 240px columns = 720px in 500px viewport): full 12px at scroll end.
+            view.columns[1].select_name("B")
+            view.flush_selection()
+            wait_loaded(view.columns[2])
+            self._allocate_view(view, 500)
+            self.assertIs(view.columns_box.get_children()[-1], margin)
+            self.assertTrue(margin.get_visible())
+            self.assertEqual(margin.get_allocation().width, COLUMN_RIGHT_MARGIN)
+            self.assertGreaterEqual(hadj.get_upper(), 720 + COLUMN_RIGHT_MARGIN)
 
 
 def _activate_menu(menu, label):

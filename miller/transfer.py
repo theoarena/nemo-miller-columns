@@ -14,6 +14,38 @@ import gi
 gi.require_version("Gdk", "3.0")
 from gi.repository import Gdk, Gio, GLib
 
+from miller.listing import _local_path
+
+
+def is_directory_writable(path: str) -> bool:
+    """Return whether ``path`` is an existing writable directory.
+
+    Checks Gio ``access::can-write`` so backend permissions match Nemo.
+    Falls back to ``os.access(local, os.W_OK | os.X_OK)`` on ``GLib.Error``
+    or when the attribute is absent.
+
+    Args:
+        path: Local directory path or URI.
+
+    Returns:
+        False for non-local paths, missing paths, or non-directories.
+
+    @tags: #scope/file-ops #action/read #type/helper #side-effect/filesystem
+    """
+    local = _local_path(path)
+    if local is None or not os.path.isdir(local):
+        return False
+    try:
+        info = Gio.File.new_for_path(local).query_info(
+            "access::can-write",
+            Gio.FileQueryInfoFlags.NONE,
+            None,
+        )
+    except GLib.Error:
+        return os.access(local, os.W_OK | os.X_OK)
+    if not info.has_attribute("access::can-write"):
+        return os.access(local, os.W_OK | os.X_OK)
+    return bool(info.get_attribute_boolean("access::can-write"))
 
 
 def create_subfolder(parent_path: str, name: str) -> str:

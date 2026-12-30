@@ -51,3 +51,76 @@ class I18nTests(unittest.TestCase):
         install(languages=["ru"])
         self.assertEqual(_("Empty folder"), "Empty folder")
         self.assertEqual(ngettext("%d item", "%d items", 2) % 2, "2 items")
+
+    def test_english_header_action_msgids(self):
+        expected = [
+            "Sort",
+            "Sort by",
+            "Direction",
+            "Name",
+            "Ascending",
+            "Descending",
+            "Sort: %s, %s",
+            "Folder is read-only",
+            "New Folder",
+            "Type",
+            "Size",
+            "Modified",
+        ]
+        for msgid in expected:
+            self.assertEqual(_(msgid), msgid)
+        self.assertEqual(
+            _("Sort: %s, %s") % (_("Name"), _("Ascending").lower()),
+            "Sort: Name, ascending",
+        )
+
+    def test_pt_header_action_msgids(self):
+        expected = {
+            "Sort": "Ordenar",
+            "Sort by": "Ordenar por",
+            "Direction": "Direção",
+            "Name": "Nome",
+            "Ascending": "Crescente",
+            "Descending": "Decrescente",
+            "Sort: %s, %s": "Ordenar: %s, %s",
+            "Folder is read-only": "A pasta é somente leitura",
+            "New Folder": "Nova Pasta",
+            "Type": "Tipo",
+            "Size": "Tamanho",
+            "Modified": "Modificado",
+        }
+        for lang in ("pt", "pt_BR"):
+            install(languages=[lang])
+            for msgid, translation in expected.items():
+                self.assertEqual(_(msgid), translation)
+            self.assertEqual(
+                _("Sort: %s, %s") % (_("Name"), _("Ascending").lower()),
+                "Ordenar: Nome, crescente",
+            )
+
+    def test_it_catalog_baseline_plurals_and_header_actions(self):
+        expected = {
+            "Empty folder": "Cartella vuota",
+            "New Folder": "Nuova Cartella",
+            "Type": "Tipo",
+            "Size": "Dimensione",
+            "Modified": "Modificato",
+            "Sort": "Ordina",
+            "Sort by": "Ordina per",
+            "Direction": "Direzione",
+            "Name": "Nome",
+            "Ascending": "Crescente",
+            "Descending": "Decrescente",
+            "Sort: %s, %s": "Ordina: %s, %s",
+            "Folder is read-only": "La cartella è di sola lettura",
+        }
+        for lang in ("it", "it_IT"):
+            install(languages=[lang])
+            for msgid, translation in expected.items():
+                self.assertEqual(_(msgid), translation)
+            self.assertEqual(ngettext("%d item", "%d items", 1) % 1, "1 oggetto")
+            self.assertEqual(ngettext("%d item", "%d items", 2) % 2, "2 oggetti")
+            self.assertEqual(
+                _("Sort: %s, %s") % (_("Name"), _("Ascending").lower()),
+                "Ordina: Nome, crescente",
+            )

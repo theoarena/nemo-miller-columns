@@ -29,6 +29,7 @@ class ConfigContractTest(unittest.TestCase):
         self.assertEqual(config.COLUMN_MIN_WIDTH, 140)
         self.assertEqual(config.COLUMN_MAX_WIDTH, 600)
         self.assertEqual(config.COLUMN_RESIZE_HANDLE_WIDTH, 6)
+        self.assertEqual(config.COLUMN_RIGHT_MARGIN, 12)
         self.assertEqual(config.BOARD_MIN_SIZE, 100)
         self.assertEqual(config.PREVIEW_CONTENT_WIDTH, 360)
         self.assertEqual(config.PREVIEW_CONTENT_MARGIN, 24)
@@ -41,6 +42,7 @@ class ConfigContractTest(unittest.TestCase):
         self.assertEqual(config.ROW_ICON_SIZE, 16)
         self.assertEqual(config.EMBLEM_ICON_SIZE, 8)
         self.assertEqual(config.MENU_ICON_SIZE, 16)
+        self.assertEqual(config.HEADER_ACTION_ICON_SIZE, 22)
 
 
 if __name__ == "__main__":

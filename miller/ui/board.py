@@ -42,6 +42,7 @@ from gi.repository import GLib, Gtk
 
 from miller.config import (
     BOARD_MIN_SIZE,
+    COLUMN_RIGHT_MARGIN,
     KEYBOARD_DIR_DELAY_MS,
     KEYBOARD_PREVIEW_DELAY_MS,
 )
@@ -50,6 +51,62 @@ from miller.data import FileEntry
 from miller.theme import bind_accent_ink, install_theme
 from miller.ui.column import MillerColumn
 from miller.ui.preview import PreviewPane
+
+
+def _right_margin_width(columns_width: int, viewport_width: int, preview_open: bool) -> int:
+    """Return trailing right-margin width in pixels after the last column.
+
+    Returns 0 when a preview is mounted or there are no columns, clamps to
+    remaining viewport space when the margin alone would overflow horizontally,
+    and otherwise returns ``COLUMN_RIGHT_MARGIN``.
+
+    @tags: #scope/widget #action/render #type/helper #format/int #side-effect/pure-function
+    """
+    if preview_open or columns_width <= 0:
+        return 0
+    if viewport_width <= 0:
+        return COLUMN_RIGHT_MARGIN
+    if columns_width <= viewport_width < columns_width + COLUMN_RIGHT_MARGIN:
+        return max(0, viewport_width - columns_width)
+    return COLUMN_RIGHT_MARGIN
+
+
+class _RightMargin(Gtk.Box):
+    """Trailing breathing spacer whose minimum width drops to 0 while columns fit.
+
+    Reporting ``(0, COLUMN_RIGHT_MARGIN)`` lets GTK 3 compress the gap to
+    remaining viewport slack in a single layout pass without forcing a
+    horizontal scrollbar; flipping the minimum to ``COLUMN_RIGHT_MARGIN`` on
+    overflow preserves the full trailing gap at the end of horizontal scroll.
+
+    @tags: #scope/widget #type/widget #action/render
+    """
+
+    def __init__(self) -> None:
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self.get_style_context().add_class("mc-column-right-margin")
+        self.set_can_focus(False)
+        self.set_hexpand(False)
+        self.set_vexpand(True)
+        self.set_valign(Gtk.Align.FILL)
+        self.set_no_show_all(True)
+        self._min_width = 0
+
+    def set_overflow(self, overflow: bool) -> None:
+        """Toggle whether the spacer insists on its full minimum width.
+
+        @tags: #scope/widget #action/render #type/helper
+        """
+        new_min = COLUMN_RIGHT_MARGIN if overflow else 0
+        if new_min != self._min_width:
+            self._min_width = new_min
+            self.queue_resize_no_redraw()
+
+    def do_get_preferred_width(self):
+        return (self._min_width, COLUMN_RIGHT_MARGIN)
+
+    def do_get_preferred_width_for_height(self, _height):
+        return (self._min_width, COLUMN_RIGHT_MARGIN)
 
 
 class FlexScrolledWindow(Gtk.ScrolledWindow):
@@ -62,6 +119,15 @@ class FlexScrolledWindow(Gtk.ScrolledWindow):
 
     @tags: #scope/widget #type/widget #scope/slot-lifecycle
     """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.on_pre_allocate: Optional[Callable[[int], None]] = None
+
+    def do_size_allocate(self, allocation) -> None:
+        if self.on_pre_allocate is not None:
+            self.on_pre_allocate(allocation.width)
+        Gtk.ScrolledWindow.do_size_allocate(self, allocation)
 
     def do_get_preferred_width(self):
         """do_get_preferred_width.
@@ -161,6 +227,8 @@ class MillerColumnsView(Gtk.EventBox):
         self._dead = False
         self._current_column: Optional[MillerColumn] = None
 
+        self._right_margin = _RightMargin()
+
         self.preview_pane = PreviewPane()
         self._preview_scroll = Gtk.ScrolledWindow()
         self._preview_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
@@ -171,6 +239,7 @@ class MillerColumnsView(Gtk.EventBox):
         self._preview_scroll.add(self.preview_pane)
 
         self.scroller = FlexScrolledWindow()
+        self.scroller.on_pre_allocate = self._update_right_margin_overflow
         self.scroller.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.NEVER)
         self.scroller.set_hexpand(True)
         self.scroller.set_vexpand(True)
@@ -388,6 +457,53 @@ class MillerColumnsView(Gtk.EventBox):
         """
         if self._pending_scroll is not None and self._pending_scroll_wait_layout:
             self._apply_pending_scroll(consume=True)
+
+    def _update_right_margin_overflow(self, viewport_width: int) -> None:
+        """Tell ``_right_margin`` whether columns alone overflow the viewport.
+
+        Runs before ``Gtk.ScrolledWindow.do_size_allocate`` so preferred width
+        negotiation settles exact-fit and partial-slack cases in one pass.
+
+        @tags: #scope/widget #action/render #type/helper
+        """
+        if self._dead or self._right_margin.get_parent() is not self.columns_box:
+            return
+        columns_width = sum(col.get_column_width() for col in self.columns)
+        self._right_margin.set_overflow(viewport_width > 1 and columns_width > viewport_width)
+
+    def _sync_right_margin(self) -> None:
+        """Maintain ``mc-column-last`` and the trailing ``_right_margin`` spacer.
+
+        @tags: #scope/widget #action/render #type/helper
+        """
+        if self._dead:
+            return
+        preview_open = self._preview_scroll.get_parent() is self.columns_box
+        last_column = self.columns[-1] if (self.columns and not preview_open) else None
+        for column in self.columns:
+            style = column.get_style_context()
+            if column is last_column:
+                if not style.has_class("mc-column-last"):
+                    style.add_class("mc-column-last")
+            elif style.has_class("mc-column-last"):
+                style.remove_class("mc-column-last")
+
+        if preview_open or not self.columns:
+            parent = self._right_margin.get_parent()
+            if parent is not None:
+                parent.remove(self._right_margin)
+            if self._right_margin.get_visible():
+                self._right_margin.hide()
+            return
+
+        if self._right_margin.get_parent() is None:
+            self.columns_box.pack_start(self._right_margin, False, False, 0)
+        children = self.columns_box.get_children()
+        if children and children[-1] is not self._right_margin:
+            self.columns_box.reorder_child(self._right_margin, -1)
+        if not self._right_margin.get_visible():
+            self._right_margin.show()
+        self._update_right_margin_overflow(self.scroller.get_allocated_width())
 
     def _on_column_select(self, column: MillerColumn, entry: Optional[FileEntry]) -> None:
         """Apply a click now, and wait for a keyboard move onto a row.
@@ -621,6 +737,7 @@ class MillerColumnsView(Gtk.EventBox):
         self.columns_box.pack_start(parent_column, False, False, 0)
         self.columns_box.reorder_child(parent_column, 0)
         parent_column.show_all()
+        self._sync_right_margin()
         # The select notifies the board. If it is deferred until the listing
         # finishes, the suspend flag has to be raised again then or the
         # highlight opens the folder we just climbed out of.
@@ -670,7 +787,23 @@ class MillerColumnsView(Gtk.EventBox):
         column.set_column_width(data.resolve_column_width(column.directory_path))
         column.on_resize_state = self._on_resize_state
         column.on_width_changed = self._on_column_width_changed
+        column.on_sort_changed = self._on_column_sort_changed
         return column
+
+    def _on_column_sort_changed(
+        self, column: MillerColumn, criterion: str, direction: str
+    ) -> None:
+        """Persist a column sort change and mirror it to same-folder columns.
+
+        @tags: #scope/widget #scope/view-preference #action/write #side-effect/filesystem
+        """
+        ignore_metadata, _inherit = data._preference_flags(None, None)
+        if not ignore_metadata:
+            data.set_column_sort(column.directory_path, criterion, direction)
+        for other in self.columns:
+            if other is column or other.directory_path != column.directory_path:
+                continue
+            other.set_sort(criterion, direction, notify=False)
 
     def _on_resize_state(self, active: bool) -> None:
         """Freeze or release the horizontal auto-scroll around a drag.
@@ -698,6 +831,7 @@ class MillerColumnsView(Gtk.EventBox):
                 other.reset_column_width()
             else:
                 other.set_column_width(width)
+        self._sync_right_margin()
 
     def _append_column(self, path: str) -> MillerColumn:
         """Create and append a column for ``path``, scheduling an end scroll.
@@ -708,6 +842,7 @@ class MillerColumnsView(Gtk.EventBox):
         self.columns.append(column)
         self.columns_box.pack_start(column, False, False, 0)
         column.show_all()
+        self._sync_right_margin()
         self._queue_scroll("end", wait_layout=True)
         return column
 
@@ -723,6 +858,7 @@ class MillerColumnsView(Gtk.EventBox):
                 parent.remove(column)
             column.destroy()
         self._fallback_current_column()
+        self._sync_right_margin()
 
     def _mark_current_column(self, column: MillerColumn) -> None:
         """Paint the accent on ``column`` and clear it everywhere else.
@@ -769,6 +905,7 @@ class MillerColumnsView(Gtk.EventBox):
         parent = self._preview_scroll.get_parent()
         if parent is not None:
             parent.remove(self._preview_scroll)
+        self._sync_right_margin()
 
     def _show_preview(self, path: str) -> None:
         """_show_preview.
@@ -779,6 +916,7 @@ class MillerColumnsView(Gtk.EventBox):
             self.columns_box.pack_start(self._preview_scroll, True, True, 0)
         self.preview_pane.update_file(path)
         self._preview_scroll.show_all()
+        self._sync_right_margin()
 
     def _show_selection_summary(self, entries) -> None:
         """Show the multi-selection summary in the preview slot.
@@ -792,6 +930,7 @@ class MillerColumnsView(Gtk.EventBox):
             self.columns_box.pack_start(self._preview_scroll, True, True, 0)
         self.preview_pane.update_selection(entries)
         self._preview_scroll.show_all()
+        self._sync_right_margin()
 
     def _notify_active_path(self) -> None:
         """_notify_active_path.

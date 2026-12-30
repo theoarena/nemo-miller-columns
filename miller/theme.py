@@ -83,6 +83,14 @@ def build_css() -> str:
   border-right-color: alpha(@theme_fg_color, 0.12);  
 }
 
+.mc-column.mc-column-last {
+  border-right-width: 0;
+}
+
+.mc-column-right-margin {
+  background-color: @theme_base_color;
+}
+
 .mc-column-resize-handle {
   background-color: transparent;
   transition: background-color 250ms ease-in-out;
@@ -97,10 +105,64 @@ def build_css() -> str:
 .mc-column-header {
   background-color: shade(@theme_bg_color, 0.96);
   color: @theme_fg_color;
-  padding: 6px 10px;
+  padding: 3px 6px 3px 10px;
   border-bottom-width: 1px;
   border-bottom-style: solid;
   border-bottom-color: alpha(@theme_fg_color, 0.065);
+}
+
+.mc-header-btn {
+  min-width: 28px;
+  min-height: 28px;
+  padding: 2px;
+  margin: 0;
+  background-color: transparent;
+  background-image: none;
+  border-width: 1px;
+  border-style: solid;
+  border-color: transparent;
+  border-radius: 4px;
+  box-shadow: none;
+  color: alpha(@theme_fg_color, 0.72);
+}
+
+.mc-header-btn:hover {
+  background-color: alpha(@theme_fg_color, 0.08);
+  color: @theme_fg_color;
+}
+
+.mc-header-btn:focus {
+  border-color: alpha(@theme_selected_bg_color, 0.8);
+  color: @theme_fg_color;
+}
+
+.mc-header-btn:active,
+.mc-header-btn:checked {
+  background-color: alpha(@theme_fg_color, 0.14);
+  color: @theme_fg_color;
+}
+
+.mc-header-btn:disabled {
+  background-color: transparent;
+  border-color: transparent;
+  color: alpha(@theme_fg_color, 0.30);
+}
+
+.mc-sort-popover {
+  padding: 6px;
+}
+
+.mc-sort-section-label {
+  color: alpha(@theme_fg_color, 0.65);
+  font-weight: bold;
+  font-size: smaller;
+  padding: 4px 8px 2px 8px;
+}
+
+.mc-sort-option {
+  min-height: 26px;
+  padding: 2px 8px;
+  border-radius: 4px;
 }
 
 .mc-column-title {

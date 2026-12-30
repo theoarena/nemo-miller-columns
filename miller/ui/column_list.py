@@ -25,6 +25,7 @@ from gi.repository import Gio, GLib, Gtk, Pango
 from miller.config import (
     COLUMN_RESIZE_HANDLE_WIDTH,
     EMBLEM_ICON_SIZE,
+    HEADER_ACTION_ICON_SIZE,
     MONITOR_DEBOUNCE_MS,
     ROW_BUILD_CHUNK,
     ROW_ICON_SIZE,
@@ -33,9 +34,20 @@ from miller.config import (
 # Max wall-clock time spent building rows in a single idle tick so input and
 # GTK redraws stay responsive even when a large ListBox slows per-row inserts.
 _ROW_BUILD_BUDGET_S = 0.014
-from miller.data import FileEntry, list_directory, list_directory_async
+import miller.data as data
+from miller.data import (
+    DEFAULT_SORT_CRITERION,
+    DEFAULT_SORT_DIRECTION,
+    SORT_CRITERIA,
+    SORT_DIRECTIONS,
+    FileEntry,
+    list_directory,
+    list_directory_async,
+    sort_entries,
+)
 from miller.i18n import _, ngettext
 from miller.ui.dnd import attach_drag_and_drop
+from miller.ui.sort_popover import SortPopover, sort_icon_name, sort_tooltip
 
 # Nemo draws the first emblem at the bottom-right, then the other corners.
 _EMBLEM_CORNERS = (
@@ -151,7 +163,10 @@ class ColumnListMixin:
         self._rebuilding = True
         try:
             self._clear_list_rows()
-            entries = list_directory(self.directory_path, show_hidden=self.show_hidden)
+            entries = list_directory(
+                self.directory_path, show_hidden=self.show_hidden,
+                sort_by=self._sort_criterion, sort_order=self._sort_direction,
+            )
             if entries:
                 for entry in entries:
                     self.listbox.add(self._make_row(entry))
@@ -162,6 +177,7 @@ class ColumnListMixin:
         self.listbox.show_all()
         # show_all would otherwise undo a filter that was already applied.
         self._sync_search_chrome()
+        self._sync_new_folder_button()
         if had_focus:
             self.focus_row()
         self._flush_after_load()
@@ -353,13 +369,128 @@ class ColumnListMixin:
             current = current.get_parent()
         return False
 
-    def _build_header(self) -> None:
-        """_build_header.
+    def set_sort(self, criterion: str, direction: str, *, notify: bool = True) -> None:
+        """Apply ``(criterion, direction)`` live without rebuilding rows or pruning.
 
-        @tags: #scope/widget #action/render
+        Preserves selection, multi-selection, anchor row, open preview, and
+        deeper columns. Scrolls the selected row minimally into view after
+        reordering and notifies ``on_sort_changed`` when ``notify`` is true.
+
+        @tags: #scope/widget #scope/view-preference #action/write #action/render
         """
-        header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        header.get_style_context().add_class("mc-column-header")
+        crit = criterion if criterion in SORT_CRITERIA else DEFAULT_SORT_CRITERION
+        direc = direction if direction in SORT_DIRECTIONS else DEFAULT_SORT_DIRECTION
+        changed = (crit != self._sort_criterion) or (direc != self._sort_direction)
+        self._sort_criterion = crit
+        self._sort_direction = direc
+        self._sync_sort_controls()
+        if not changed:
+            return
+        if self._loading:
+            self._sort_dirty_during_load = True
+            if self._pending_entries:
+                self._pending_entries = (
+                    self._pending_entries[: self._chunk_index]
+                    + sort_entries(self._pending_entries[self._chunk_index :], crit, direc)
+                )
+        self._reorder_rows_for_sort()
+        self._scroll_selected_row_into_view()
+        if notify and self.on_sort_changed is not None:
+            self.on_sort_changed(self, crit, direc)
+
+    def _reorder_rows_for_sort(self) -> None:
+        """Reorder existing real rows in place according to current sort settings.
+
+        @tags: #scope/widget #action/render #type/helper
+        """
+        rows = self._real_rows()
+        if not rows:
+            return
+        ordered = sort_entries(
+            [row.file_entry for row in rows],
+            self._sort_criterion,
+            self._sort_direction,
+        )
+        rank = {(entry.path or entry.name): idx for idx, entry in enumerate(ordered)}
+        end_rank = len(ordered)
+
+        def _cmp(row_a, row_b, _user_data=None):
+            entry_a = getattr(row_a, "file_entry", None)
+            entry_b = getattr(row_b, "file_entry", None)
+            rank_a = rank.get(entry_a.path or entry_a.name, end_rank) if entry_a is not None else end_rank
+            rank_b = rank.get(entry_b.path or entry_b.name, end_rank) if entry_b is not None else end_rank
+            return (rank_a > rank_b) - (rank_a < rank_b)
+
+        self._suppress_select = True
+        try:
+            self.listbox.set_sort_func(_cmp, None)
+            self.listbox.set_sort_func(None, None)
+        finally:
+            self._suppress_select = False
+
+    def _scroll_selected_row_into_view(self) -> None:
+        """Schedule a minimal vertical scroll so the selected row stays visible.
+
+        Deferred to idle because row coordinates update after GTK reallocates
+        following a sort reorder or refresh.
+
+        @tags: #scope/widget #scope/navigation #action/render #type/helper
+        """
+        if self._dead or self._sort_scroll_idle:
+            return
+        self._sort_scroll_idle = GLib.idle_add(self._on_sort_scroll_idle)
+
+    def _on_sort_scroll_idle(self) -> bool:
+        """Scroll the vertical adjustment minimally to show the active selection.
+
+        @tags: #scope/widget #scope/navigation #action/render
+        """
+        self._sort_scroll_idle = 0
+        if self._dead:
+            return False
+        selected = [
+            row
+            for row in self.listbox.get_selected_rows()
+            if self._is_visible_real_row(row)
+        ]
+        if not selected:
+            return False
+        focused = self._focused_row()
+        target = focused if focused in selected else selected[0]
+        vadj = self.list_scroll.get_vadjustment()
+        if vadj is None:
+            return False
+        alloc = target.get_allocation()
+        if alloc.height <= 1:
+            return False
+        coords = target.translate_coordinates(self.listbox, 0, 0)
+        if coords is None:
+            return False
+        page = vadj.get_page_size()
+        if page <= 1:
+            return False
+        top = float(coords[1])
+        bottom = top + float(alloc.height)
+        view_top = vadj.get_value()
+        view_bottom = view_top + page
+        if top < view_top:
+            new_val = top
+        elif bottom > view_bottom:
+            new_val = bottom - page
+        else:
+            return False
+        lower = vadj.get_lower()
+        max_val = max(lower, vadj.get_upper() - page)
+        vadj.set_value(max(lower, min(max_val, new_val)))
+        return False
+
+    def _build_header(self) -> None:
+        """Build the column header with title, responsive count, and action buttons.
+
+        @tags: #scope/widget #action/render #action/bind
+        """
+        self._header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self._header.get_style_context().add_class("mc-column-header")
 
         self.title_label = Gtk.Label(label=_folder_title(self.directory_path))
         self.title_label.get_style_context().add_class("mc-column-title")
@@ -367,14 +498,178 @@ class ColumnListMixin:
         self.title_label.set_hexpand(True)
         self.title_label.set_xalign(0)
         self.title_label.set_ellipsize(Pango.EllipsizeMode.END)
+        self.title_label.set_single_line_mode(True)
 
         self.count_label = Gtk.Label(label=_item_count_label(0))
         self.count_label.get_style_context().add_class("mc-column-count")
         self.count_label.set_halign(Gtk.Align.END)
+        self.count_label.set_no_show_all(True)
+        self.count_label.set_visible(True)
 
-        header.pack_start(self.title_label, True, True, 0)
-        header.pack_end(self.count_label, False, False, 0)
-        self.pack_start(header, False, False, 0)
+        self._header_actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
+        self._header_actions.set_valign(Gtk.Align.CENTER)
+
+        new_folder_icon = Gtk.Image.new_from_icon_name("folder-new-symbolic", Gtk.IconSize.MENU)
+        new_folder_icon.set_pixel_size(HEADER_ACTION_ICON_SIZE)
+        self.new_folder_button = Gtk.Button()
+        self.new_folder_button.set_image(new_folder_icon)
+        self.new_folder_button.set_always_show_image(True)
+        self.new_folder_button.set_relief(Gtk.ReliefStyle.NONE)
+        self.new_folder_button.set_valign(Gtk.Align.CENTER)
+        self.new_folder_button.set_halign(Gtk.Align.CENTER)
+        self.new_folder_button.get_style_context().add_class("mc-header-btn")
+        self.new_folder_button.connect("clicked", self._on_new_folder_clicked)
+
+        self._sort_icon = Gtk.Image.new_from_icon_name(
+            sort_icon_name(self._sort_direction), Gtk.IconSize.MENU
+        )
+        self._sort_icon.set_pixel_size(HEADER_ACTION_ICON_SIZE)
+        self.sort_button = Gtk.MenuButton()
+        self.sort_button.set_image(self._sort_icon)
+        self.sort_button.set_always_show_image(True)
+        self.sort_button.set_relief(Gtk.ReliefStyle.NONE)
+        self.sort_button.set_valign(Gtk.Align.CENTER)
+        self.sort_button.set_halign(Gtk.Align.CENTER)
+        self.sort_button.get_style_context().add_class("mc-header-btn")
+        self.sort_popover = SortPopover(
+            self.sort_button,
+            self._sort_criterion,
+            self._sort_direction,
+            self._on_sort_option_chosen,
+        )
+        self.sort_button.set_popover(self.sort_popover)
+        self.sort_button.connect("toggled", self._on_sort_button_toggled)
+
+        self._header_actions.pack_start(self.new_folder_button, False, False, 0)
+        self._header_actions.pack_start(self.sort_button, False, False, 0)
+        self._header_actions.show_all()
+
+        self._header.pack_start(self.title_label, True, True, 0)
+        self._header.pack_start(self.count_label, False, False, 0)
+        self._header.pack_start(self._header_actions, False, False, 0)
+        self._header.connect("size-allocate", self._on_header_size_allocate)
+        self.pack_start(self._header, False, False, 0)
+
+        self._sync_new_folder_button()
+        self._sync_sort_controls()
+        self._sync_header_count_visibility(self._column_width)
+
+    def _sync_new_folder_button(self) -> None:
+        """Enable or disable the header New Folder button from folder writability.
+
+        @tags: #scope/widget #scope/file-ops #action/render
+        """
+        writable = data.is_directory_writable(self.directory_path)
+        self.new_folder_button.set_sensitive(writable)
+        label = _("New Folder")
+        tip = label if writable else _("Folder is read-only")
+        self.new_folder_button.set_tooltip_text(tip)
+        accessible = self.new_folder_button.get_accessible()
+        accessible.set_name(label)
+        accessible.set_description("" if writable else _("Folder is read-only"))
+
+    def _on_new_folder_clicked(self, _button: Gtk.Button) -> None:
+        """Create a new subfolder when writable, refreshing state on failure.
+
+        @tags: #scope/widget #scope/file-ops #action/write
+        """
+        if not data.is_directory_writable(self.directory_path):
+            self._sync_new_folder_button()
+            return
+        try:
+            self.create_folder()
+        except (GLib.Error, OSError):
+            self._sync_new_folder_button()
+
+    def _sync_sort_controls(self) -> None:
+        """Keep sort icon, tooltip, accessible name, and popover in sync.
+
+        @tags: #scope/widget #scope/view-preference #action/render
+        """
+        self._sort_icon.set_from_icon_name(
+            sort_icon_name(self._sort_direction), Gtk.IconSize.MENU
+        )
+        self._sort_icon.set_pixel_size(HEADER_ACTION_ICON_SIZE)
+        tip = sort_tooltip(self._sort_criterion, self._sort_direction)
+        self.sort_button.set_tooltip_text(tip)
+        self.sort_button.get_accessible().set_name(tip)
+        self.sort_popover.sync(self._sort_criterion, self._sort_direction)
+
+    def _on_sort_button_toggled(self, button: Gtk.MenuButton) -> None:
+        """Sync and focus the sort popover when opened; hide when toggled off.
+
+        @tags: #scope/widget #action/bind #scope/navigation
+        """
+        if button.get_active():
+            self._sync_sort_controls()
+            GLib.idle_add(self._focus_sort_popover_if_open)
+            return
+        self.sort_popover.hide()
+
+    def _focus_sort_popover_if_open(self) -> bool:
+        """Focus the active criterion inside the open popover after GTK maps it.
+
+        @tags: #scope/widget #scope/navigation #action/bind
+        """
+        if self._dead or not self.sort_button.get_active():
+            return False
+        self.sort_popover.focus_active()
+        return False
+
+    def _on_sort_option_chosen(self, criterion: str, direction: str) -> None:
+        """Apply a sort choice from ``self.sort_popover``.
+
+        @tags: #scope/widget #scope/view-preference #action/bind
+        """
+        self.set_sort(criterion, direction, notify=True)
+
+    def _sync_header_count_visibility(self, width: Optional[int] = None) -> None:
+        """Hide ``count_label`` before ``title_label`` would need to ellipsize.
+
+        @tags: #scope/widget #action/render #type/helper
+        """
+        alloc_w = self._header.get_allocated_width()
+        if (width is None or width <= 1) and alloc_w > 1:
+            header_w = alloc_w
+        else:
+            col_ctx = self.get_style_context()
+            col_border = col_ctx.get_border(col_ctx.get_state())
+            base_w = width if (width is not None and width > 1) else self._column_width
+            header_w = base_w - col_border.left - col_border.right
+
+        ctx = self._header.get_style_context()
+        state = ctx.get_state()
+        padding = ctx.get_padding(state)
+        border = ctx.get_border(state)
+        available = header_w - (padding.left + padding.right + border.left + border.right)
+
+        title_nat = self.title_label.create_pango_layout(self.title_label.get_text()).get_pixel_size()[0]
+        count_nat = self.count_label.create_pango_layout(self.count_label.get_text()).get_pixel_size()[0]
+        actions_nat = self._header_actions.get_preferred_width()[1]
+        spacing = self._header.get_spacing()
+        should_show = available >= (title_nat + count_nat + actions_nat + 2 * spacing)
+        if should_show != self.count_label.get_visible():
+            self.count_label.set_visible(should_show)
+
+    def _on_header_size_allocate(self, _widget: Gtk.Widget, _allocation) -> None:
+        """Re-evaluate count visibility on idle after the header reallocates.
+
+        @tags: #scope/widget #action/render
+        """
+        if self._dead or self._header_count_idle:
+            return
+        self._header_count_idle = GLib.idle_add(self._on_header_count_idle)
+
+    def _on_header_count_idle(self) -> bool:
+        """Run the deferred header count visibility check.
+
+        @tags: #scope/widget #action/render
+        """
+        self._header_count_idle = 0
+        if self._dead:
+            return False
+        self._sync_header_count_visibility()
+        return False
 
     def _build_list(self) -> None:
         """_build_list.
@@ -523,11 +818,13 @@ class ColumnListMixin:
             margin = self.search_chip.get_style_context().get_margin(Gtk.StateFlags.NORMAL)
             self._set_search_list_padding(natural + margin.top + margin.bottom)
             self.count_label.set_text(_item_count_label(len(self._visible_real_rows())))
+            self._sync_header_count_visibility()
             return
         self.search_chip.hide()
         self.search_label.hide()
         self._set_search_list_padding(0)
         self.count_label.set_text(_item_count_label(len(self._real_rows())))
+        self._sync_header_count_visibility()
 
     def _set_search_list_padding(self, top: int) -> None:
         """Inset the rows by ``top`` pixels, or restore the stylesheet.
@@ -793,6 +1090,7 @@ class ColumnListMixin:
         @tags: #scope/file-ops #action/read #action/render #lifecycle/init #scope/widget #complexity/high #side-effect/filesystem
         """
         self._cancel_load()
+        self._sort_dirty_during_load = False
         generation = self._load_generation
         self._loading = True
         self._rebuilding = True
@@ -811,7 +1109,10 @@ class ColumnListMixin:
                 or cancellable.is_cancelled()
             ):
                 return
-            self._start_row_chunks(entries)
+            sorted_entries = sort_entries(
+                list(entries), self._sort_criterion, self._sort_direction
+            )
+            self._start_row_chunks(sorted_entries)
 
         list_directory_async(
             self.directory_path,
@@ -915,9 +1216,13 @@ class ColumnListMixin:
         self._loading = False
         self._load_cancellable = None
         self._rebuilding = False
+        if self._sort_dirty_during_load:
+            self._sort_dirty_during_load = False
+            self._reorder_rows_for_sort()
         had_focus = self._owns_focus()
         self.listbox.show_all()
         self._sync_search_chrome()
+        self._sync_new_folder_button()
         if had_focus:
             self.focus_row()
         self._flush_after_load()
@@ -1012,6 +1317,15 @@ class ColumnListMixin:
         self._after_load.clear()
         self._cancel_load()
         self._stop_directory_monitor()
+        if self._header_count_idle:
+            GLib.source_remove(self._header_count_idle)
+            self._header_count_idle = 0
+        if self._sort_scroll_idle:
+            GLib.source_remove(self._sort_scroll_idle)
+            self._sort_scroll_idle = 0
+        popover = getattr(self, "sort_popover", None)
+        if popover is not None:
+            popover.dismiss()
         if self._context_menu is not None:
             self._context_menu.destroy()
             self._context_menu = None

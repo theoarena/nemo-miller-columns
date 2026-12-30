@@ -61,6 +61,16 @@ COLUMN_MAX_WIDTH = 600
 # @tags: #type/constant #format/int #scope/widget #scope/shared #type/widget
 COLUMN_RESIZE_HANDLE_WIDTH = 6
 
+# Right spacing reserved between a column's content and its edge.
+#
+# @tags: #type/constant #format/int #scope/widget #scope/shared #type/widget
+COLUMN_RIGHT_MARGIN = 12
+
+# Column header action button icon pixel size.
+#
+# @tags: #type/constant #format/int #scope/widget #scope/shared #action/render
+HEADER_ACTION_ICON_SIZE = 22
+
 # Minimum reported by the board scrolled window so Nemo can shrink.
 #
 # @tags: #type/constant #format/int #scope/widget #scope/shared #type/widget

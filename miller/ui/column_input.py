@@ -384,6 +384,29 @@ class ColumnInputMixin:
         """
         self._search_im.set_client_window(None)
 
+    def _header_or_popover_focused(self) -> bool:
+        """Return True while the sort popover is open or focus sits inside the header/popover.
+
+        @tags: #scope/navigation #scope/widget #action/read #type/helper
+        """
+        sort_button = getattr(self, "sort_button", None)
+        if sort_button is not None and sort_button.get_active():
+            return True
+        toplevel = self.get_toplevel()
+        if not isinstance(toplevel, Gtk.Window):
+            return False
+        focused = toplevel.get_focus()
+        if focused is None:
+            return False
+        header = getattr(self, "_header", None)
+        popover = getattr(self, "sort_popover", None)
+        current = focused
+        while current is not None:
+            if current is header or current is popover:
+                return True
+            current = current.get_parent()
+        return False
+
     def _on_key_press(self, _widget: Gtk.Widget, event: Gdk.EventKey) -> bool:
         """Route shortcuts, then let a dead key compose before a plain letter.
 
@@ -393,7 +416,7 @@ class ColumnInputMixin:
 
         @tags: #scope/navigation #scope/widget #scope/file-ops #action/bind #type/helper
         """
-        if self._rename_active():
+        if self._rename_active() or self._header_or_popover_focused():
             return False
         keyval = event.keyval
         state = event.state or 0

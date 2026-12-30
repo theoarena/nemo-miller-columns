@@ -6,6 +6,7 @@ return. Shared path helpers used by the other data modules live here too.
 
 from __future__ import annotations
 
+import math
 import os
 import re
 from dataclasses import dataclass
@@ -89,6 +90,14 @@ _METADATA_ATTRIBUTES = ",".join((
 # @tags: #type/constant #scope/file-ops #format/int
 _ENUMERATE_BATCH = 256
 
+# Supported per-column sort criteria and directions.
+# @tags: #type/constant #scope/file-ops #scope/shared
+SORT_CRITERIA: tuple[str, ...] = ("name", "modified", "size", "type")
+SORT_DIRECTIONS: tuple[str, ...] = ("asc", "desc")
+DEFAULT_SORT_CRITERION: str = "name"
+DEFAULT_SORT_DIRECTION: str = "asc"
+DEFAULT_SORT: tuple[str, str] = (DEFAULT_SORT_CRITERION, DEFAULT_SORT_DIRECTION)
+
 
 @dataclass
 class FileEntry:
@@ -143,18 +152,25 @@ class FileEntry:
     emblems: tuple[str, ...] = ()
 
 
-def list_directory(path: str, show_hidden: bool = False) -> list[FileEntry]:
+def list_directory(
+    path: str,
+    show_hidden: bool = False,
+    sort_by: str = DEFAULT_SORT_CRITERION,
+    sort_order: str = DEFAULT_SORT_DIRECTION,
+) -> list[FileEntry]:
     """List one directory level for a column.
 
     Missing or unreadable paths return an empty list instead of raising, so
     a column can render an empty state while the user is mid-navigation.
-    Results are directories first, then files, each group in case-insensitive
-    natural order (``file2`` before ``file10``).
+    Results are directories first, then files, ordered by ``sort_by`` and
+    ``sort_order`` (defaulting to case-insensitive natural name ascending).
 
     Args:
         path: Directory path. ``~`` is expanded.
         show_hidden: When false, names starting with ``.`` are omitted.
             ``.`` and ``..`` are never returned either way.
+        sort_by: Criterion from ``SORT_CRITERIA``.
+        sort_order: Direction from ``SORT_DIRECTIONS``.
 
     Returns:
         Entry rows. Empty when ``path`` cannot be listed.
@@ -181,7 +197,7 @@ def list_directory(path: str, show_hidden: bool = False) -> list[FileEntry]:
         return []
     finally:
         _close_enumerator(enumerator)
-    return _sort_entries(entries)
+    return sort_entries(entries, criterion=sort_by, direction=sort_order)
 
 
 def list_directory_async(
@@ -223,7 +239,7 @@ def list_directory_async(
             # No callback: see ``list_directory_async`` docstring—caller already
             # moved on (refresh/destroy).
             return
-        callback([] if error is not None else _sort_entries(entries))
+        callback([] if error is not None else sort_entries(entries))
 
     def on_next(enumerator, result, _data) -> None:
         # Gio requires ``*_finish`` for every async result; abandoning ``result``
@@ -304,20 +320,119 @@ def _include_entry(entry: FileEntry, show_hidden: bool) -> bool:
     return True
 
 
-def _sort_entries(entries: list[FileEntry]) -> list[FileEntry]:
-    """Order directories first, then case-insensitive natural names.
+def sort_entries(
+    entries: list[FileEntry],
+    criterion: str = DEFAULT_SORT_CRITERION,
+    direction: str = DEFAULT_SORT_DIRECTION,
+) -> list[FileEntry]:
+    """Order ``entries`` in place with folders always before files.
+
+    Unknown criteria or directions fall back to ``DEFAULT_SORT``. Within each
+    group, unknown values sort after known values in both directions and ties
+    break by natural case-insensitive name ascending (with exact ``name``
+    ascending for case ties).
 
     Args:
-        entries: Unsorted rows. The list is sorted in place.
+        entries: Rows to sort in place.
+        criterion: One of ``SORT_CRITERIA``.
+        direction: One of ``SORT_DIRECTIONS``.
 
     Returns:
         The same list, ordered.
 
     @tags: #scope/file-ops #action/read #type/helper #side-effect/pure-function
     """
-    # False < True, so ``not is_dir`` puts directories in front.
-    entries.sort(key=lambda entry: (not entry.is_dir, _natural_key(entry.name)))
+    if criterion not in SORT_CRITERIA:
+        criterion = DEFAULT_SORT_CRITERION
+    if direction not in SORT_DIRECTIONS:
+        direction = DEFAULT_SORT_DIRECTION
+    descending = direction == "desc"
+
+    dirs = [entry for entry in entries if entry.is_dir]
+    files = [entry for entry in entries if not entry.is_dir]
+
+    if criterion == "name":
+        dirs = _sort_by_name(dirs, descending)
+        files = _sort_by_name(files, descending)
+    elif criterion == "modified":
+        dirs = _sort_by_optional_key(dirs, _mtime_sort_key, descending)
+        files = _sort_by_optional_key(files, _mtime_sort_key, descending)
+    elif criterion == "size":
+        dirs = _sort_by_name(dirs, descending=False)
+        files = _sort_by_optional_key(files, _size_sort_key, descending)
+    elif criterion == "type":
+        dirs = _sort_by_name(dirs, descending=False)
+        files = _sort_by_optional_key(files, _type_sort_key, descending)
+
+    entries[:] = dirs + files
     return entries
+
+
+def _sort_by_name(group: list[FileEntry], descending: bool) -> list[FileEntry]:
+    """Sort by natural case-insensitive name, keeping case ties ascending.
+
+    @tags: #scope/file-ops #action/read #type/helper #side-effect/pure-function
+    """
+    # Two stable passes keep exact-name tie-breaks ascending even when descending.
+    group.sort(key=lambda entry: entry.name)
+    group.sort(key=lambda entry: _natural_key(entry.name), reverse=descending)
+    return group
+
+
+def _sort_by_optional_key(
+    group: list[FileEntry],
+    key_fn: Callable[[FileEntry], Optional[object]],
+    descending: bool,
+) -> list[FileEntry]:
+    """Sort known values by ``key_fn`` and keep unknown values last.
+
+    @tags: #scope/file-ops #action/read #type/helper #side-effect/pure-function
+    """
+    known: list[tuple[object, FileEntry]] = []
+    unknown: list[FileEntry] = []
+    for entry in group:
+        value = key_fn(entry)
+        if value is None:
+            unknown.append(entry)
+        else:
+            known.append((value, entry))
+    known.sort(key=lambda pair: (_natural_key(pair[1].name), pair[1].name))
+    known.sort(key=lambda pair: pair[0], reverse=descending)
+    unknown.sort(key=lambda entry: (_natural_key(entry.name), entry.name))
+    return [entry for _, entry in known] + unknown
+
+
+def _mtime_sort_key(entry: FileEntry) -> Optional[float]:
+    """Return mtime when positive and finite, else None.
+
+    @tags: #scope/file-ops #action/read #type/helper #side-effect/pure-function
+    """
+    mtime = entry.mtime
+    if mtime is None or math.isnan(mtime) or mtime <= 0:
+        return None
+    return mtime
+
+
+def _size_sort_key(entry: FileEntry) -> Optional[int]:
+    """Return non-negative file size, else None. Zero bytes is known.
+
+    @tags: #scope/file-ops #action/read #type/helper #side-effect/pure-function
+    """
+    size = entry.size
+    if size is None or size < 0:
+        return None
+    return size
+
+
+def _type_sort_key(entry: FileEntry) -> Optional[str]:
+    """Return normalized MIME type when meaningful, else None.
+
+    @tags: #scope/file-ops #action/read #type/helper #side-effect/pure-function
+    """
+    ctype = (entry.content_type or "").strip().casefold()
+    if not ctype or ctype == "application/octet-stream":
+        return None
+    return ctype
 
 
 def _close_enumerator(enumerator) -> None:

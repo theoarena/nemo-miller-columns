@@ -34,6 +34,7 @@ from gi.repository import Gtk
 # stay bound here: UI tests replace them, and the mixins read this module
 # back at call time.
 from miller.config import COLUMN_MAX_WIDTH, COLUMN_MIN_WIDTH, COLUMN_WIDTH
+import miller.data as data
 from miller.data import (
     FileEntry,
     copy_to_clipboard,
@@ -106,6 +107,7 @@ class MillerColumn(Gtk.Box, ColumnListMixin, ColumnInputMixin, ColumnMenuMixin):
         # so the constructor signature stays stable.
         self.on_width_changed: Optional[Callable[[MillerColumn, Optional[int]], None]] = None
         self.on_resize_state: Optional[Callable[[bool], None]] = None
+        self.on_sort_changed: Optional[Callable[[MillerColumn, str, str], None]] = None
         self._column_width = COLUMN_WIDTH
         self._resize_dragging = False
         self._resize_start_x_root = 0.0
@@ -146,6 +148,11 @@ class MillerColumn(Gtk.Box, ColumnListMixin, ColumnInputMixin, ColumnMenuMixin):
         self.set_vexpand(True)
         self.set_valign(Gtk.Align.FILL)
 
+        self._sort_criterion, self._sort_direction = data.resolve_column_sort(self.directory_path)
+        self._header_count_idle = 0
+        self._sort_scroll_idle = 0
+        self._sort_dirty_during_load = False
+
         self._build_header()
         self._build_list()
         self.connect("key-press-event", self._on_key_press)
@@ -177,6 +184,15 @@ class MillerColumn(Gtk.Box, ColumnListMixin, ColumnInputMixin, ColumnMenuMixin):
         """
         self._column_width = max(COLUMN_MIN_WIDTH, min(COLUMN_MAX_WIDTH, int(width)))
         self.set_size_request(self._column_width, -1)
+        if hasattr(self, "_header"):
+            self._sync_header_count_visibility(self._column_width)
+
+    def get_sort(self) -> tuple[str, str]:
+        """Return the active ``(criterion, direction)`` sort pair.
+
+        @tags: #scope/widget #scope/view-preference #action/read
+        """
+        return (self._sort_criterion, self._sort_direction)
 
     def reset_column_width(self) -> None:
         """Return to ``COLUMN_WIDTH`` without persisting.
@@ -233,6 +249,7 @@ class MillerColumn(Gtk.Box, ColumnListMixin, ColumnInputMixin, ColumnMenuMixin):
         created = create_subfolder(self.directory_path, chosen)
         self.refresh()
         self.select_name(os.path.basename(created))
+        self._scroll_selected_row_into_view()
         self.begin_rename()
         return created
 

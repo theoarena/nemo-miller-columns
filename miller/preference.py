@@ -22,7 +22,12 @@ gi.require_version("Gio", "2.0")
 from gi.repository import Gio, GLib
 
 from miller.config import COLUMN_MAX_WIDTH, COLUMN_MIN_WIDTH, COLUMN_WIDTH
-from miller.listing import _local_path
+from miller.listing import (
+    DEFAULT_SORT,
+    SORT_CRITERIA,
+    SORT_DIRECTIONS,
+    _local_path,
+)
 
 
 # Our folder-view attribute. Distinct from the file manager's own view
@@ -59,6 +64,21 @@ DEFAULT_WIDTH_STORE_PATH: str = os.path.abspath(
 # @tags: #type/constant #scope/view-preference #scope/shared #side-effect/filesystem
 _WIDTH_STORE_CACHE: dict[str, tuple[int, int, int, dict]] = {}
 
+# Per-folder sort preference (``"criterion:direction"``). Separate from view
+# and width attributes so independent preferences never collide.
+# @tags: #type/constant #scope/view-preference #scope/widget #side-effect/filesystem
+SORT_METADATA_KEY: str = "metadata::nemo-miller-columns-sort"
+
+# JSON map of absolute path -> ``"criterion:direction"``.
+# @tags: #type/constant #scope/view-preference #scope/widget #side-effect/filesystem
+DEFAULT_SORT_STORE_PATH: str = os.path.abspath(
+    os.path.expanduser("~/.config/nemo-miller-columns/column_sorts.json")
+)
+
+# Sort store cache, same shape and invalidation as ``_STORE_CACHE``.
+# @tags: #type/constant #scope/view-preference #scope/shared #side-effect/filesystem
+_SORT_STORE_CACHE: dict[str, tuple[int, int, int, dict]] = {}
+
 # JSON store cache: path -> (st_ino, st_mtime_ns, st_size, store dict).
 # Invalidated on write (os.replace changes inode) or when the file signature
 # changes under us. Missing/corrupt files are not cached.
@@ -80,6 +100,7 @@ def _reset_caches() -> None:
     global _PREFERENCE_SETTINGS
     _STORE_CACHE.clear()
     _WIDTH_STORE_CACHE.clear()
+    _SORT_STORE_CACHE.clear()
     _PREFERENCE_SETTINGS = None
 
 
@@ -498,6 +519,139 @@ def set_column_width(
         Gio.File.new_for_path(path).set_attribute_string(
             WIDTH_METADATA_KEY,
             text,
+            Gio.FileQueryInfoFlags.NONE,
+            None,
+        )
+    except Exception:
+        # Metadata daemons are optional. The JSON write above already stuck.
+        return
+
+
+def _resolve_sort_store_path(store_path: Optional[str]) -> str:
+    """Return the sort JSON path, defaulting to ``data.DEFAULT_SORT_STORE_PATH``.
+
+    Read through ``miller.data`` at call time so tests can rebind it.
+
+    @tags: #scope/view-preference #scope/widget #type/helper
+    """
+    if store_path:
+        return store_path
+    import miller.data as data
+    return data.DEFAULT_SORT_STORE_PATH
+
+
+def _parse_sort_token(value: object) -> Optional[tuple[str, str]]:
+    """Parse ``"criterion:direction"`` strictly, or return None.
+
+    @tags: #scope/view-preference #type/helper #side-effect/pure-function
+    """
+    if not isinstance(value, str):
+        return None
+    parts = value.split(":")
+    if len(parts) != 2:
+        return None
+    criterion, direction = parts
+    if criterion not in SORT_CRITERIA or direction not in SORT_DIRECTIONS:
+        return None
+    return criterion, direction
+
+
+def _is_sort_token(value: object) -> bool:
+    """True for a valid ``"criterion:direction"`` token string.
+
+    @tags: #scope/view-preference #type/helper #side-effect/pure-function
+    """
+    return _parse_sort_token(value) is not None
+
+
+def resolve_column_sort(
+    path_or_uri: str,
+    store_path: Optional[str] = None,
+    ignore_metadata: Optional[bool] = None,
+) -> tuple[str, str]:
+    """Return the saved ``(criterion, direction)`` for one folder, or ``DEFAULT_SORT``.
+
+    The folder attribute wins over the JSON store when valid. Parents are
+    never walked so every folder keeps an independent sort choice.
+    ``ignore_metadata`` (Nemo's preference when None) skips saved records.
+
+    Args:
+        path_or_uri: Local path or ``file://`` URI.
+        store_path: Sort JSON file. Defaults to ``DEFAULT_SORT_STORE_PATH``.
+        ignore_metadata: Force the flag instead of reading Nemo's setting.
+
+    Returns:
+        ``(criterion, direction)`` tuple.
+
+    @tags: #scope/view-preference #scope/widget #action/read #side-effect/filesystem
+    """
+    path = _local_path(path_or_uri)
+    if path is None:
+        return DEFAULT_SORT
+    ignore, _inherit = _preference_flags_via_data(ignore_metadata)
+    if ignore:
+        return DEFAULT_SORT
+    attribute = _read_view_attribute(path, SORT_METADATA_KEY)
+    parsed = _parse_sort_token(attribute)
+    if parsed is not None:
+        return parsed
+    store = _load_store(
+        None,
+        path=_resolve_sort_store_path(store_path),
+        cache=_SORT_STORE_CACHE,
+        accept=_is_sort_token,
+    )
+    parsed = _parse_sort_token(store.get(path))
+    if parsed is not None:
+        return parsed
+    return DEFAULT_SORT
+
+
+def set_column_sort(
+    path_or_uri: str,
+    criterion: Optional[str],
+    direction: Optional[str] = None,
+    store_path: Optional[str] = None,
+) -> None:
+    """Remember (or with ``None`` forget) the sort preference for one folder.
+
+    Writes the JSON store atomically and mirrors the token to
+    ``SORT_METADATA_KEY``. GVFS failures are ignored because the JSON record
+    is enough. ``criterion=None`` removes the key and blanks the attribute.
+
+    Args:
+        path_or_uri: Local path or ``file://`` URI.
+        criterion: Criterion from ``SORT_CRITERIA``, or None to reset.
+        direction: Direction from ``SORT_DIRECTIONS`` (required when
+            ``criterion`` is not None).
+        store_path: Sort JSON file. Defaults to ``DEFAULT_SORT_STORE_PATH``.
+
+    Raises:
+        ValueError: ``path_or_uri`` is not local, or ``(criterion, direction)``
+            is invalid when ``criterion`` is not None.
+
+    @tags: #scope/view-preference #scope/widget #action/write #action/clear #side-effect/filesystem
+    """
+    path = _local_path(path_or_uri)
+    if path is None:
+        raise ValueError(f"Cannot store a column sort for non-local path: {path_or_uri}")
+    if criterion is None:
+        token = ""
+    else:
+        if criterion not in SORT_CRITERIA or direction not in SORT_DIRECTIONS:
+            raise ValueError(f"Invalid column sort: {criterion!r}, {direction!r}")
+        token = f"{criterion}:{direction}"
+    target = _resolve_sort_store_path(store_path)
+    store = _load_store(None, path=target, cache=_SORT_STORE_CACHE, accept=_is_sort_token)
+    if criterion is None:
+        store.pop(path, None)
+    else:
+        store[path] = token
+    _write_store(store, None, path=target, cache=_SORT_STORE_CACHE)
+    try:
+        Gio.File.new_for_path(path).set_attribute_string(
+            SORT_METADATA_KEY,
+            token,
             Gio.FileQueryInfoFlags.NONE,
             None,
         )

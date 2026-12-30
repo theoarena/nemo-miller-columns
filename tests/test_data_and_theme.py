@@ -1,7 +1,9 @@
 """Contract tests for miller.data and miller.theme."""
 
 import datetime
+import inspect
 import json
+import math
 import os
 import sys
 import tempfile
@@ -970,6 +972,15 @@ class DataAndThemeTests(unittest.TestCase):
             ".mc-column-resize-handle:hover",
             "transition: background-color 250ms ease-in-out;",
             "alpha(@theme_fg_color, 0.12)",
+            ".mc-header-btn",
+            ".mc-header-btn:hover",
+            ".mc-header-btn:focus",
+            ".mc-header-btn:disabled",
+            ".mc-sort-popover",
+            ".mc-sort-section-label",
+            ".mc-sort-option",
+            ".mc-column.mc-column-last",
+            ".mc-column-right-margin",
         ):
             self.assertIn(token, css)
         self.assertIn(
@@ -1623,6 +1634,337 @@ class _FileOperationLog:
 def _accepting_file_operation():
     """Replace the Nemo bus call with a fake that finishes immediately."""
     return _FileOperationLog(), data_module._call_nemo_file_operations
+
+
+def _make_entry(name, is_dir=False, size=0, mtime=0.0, content_type=""):
+    return data_module.FileEntry(
+        name=name,
+        path=f"/tmp/{name}",
+        uri=f"file:///tmp/{name}",
+        is_dir=is_dir,
+        size=size,
+        mtime=mtime,
+        atime=0.0,
+        content_type=content_type,
+        icon_name="folder-symbolic" if is_dir else "text-x-generic-symbolic",
+        permissions_str="rw-r--r-- (644)",
+        is_hidden=name.startswith("."),
+    )
+
+
+class SortEntriesTests(unittest.TestCase):
+    """Per-column sorting: all criteria, directions, ties, and unknown buckets."""
+
+    def test_name_natural_order_and_case_ties(self):
+        entries = [
+            _make_entry("file10.txt"),
+            _make_entry("alpha"),
+            _make_entry("Alpha"),
+            _make_entry("dir10", is_dir=True),
+            _make_entry("dir2", is_dir=True),
+            _make_entry("file2.txt"),
+        ]
+        returned = data_module.sort_entries(entries, "name", "asc")
+        self.assertIs(returned, entries)
+        self.assertEqual(
+            [e.name for e in entries],
+            ["dir2", "dir10", "Alpha", "alpha", "file2.txt", "file10.txt"],
+        )
+        data_module.sort_entries(entries, "name", "desc")
+        self.assertEqual(
+            [e.name for e in entries],
+            ["dir10", "dir2", "file10.txt", "file2.txt", "Alpha", "alpha"],
+        )
+
+    def test_modified_sorts_folders_and_files_unknown_last(self):
+        entries = [
+            _make_entry("d_zero", is_dir=True, mtime=0.0),
+            _make_entry("d_new", is_dir=True, mtime=200.0),
+            _make_entry("d_old", is_dir=True, mtime=100.0),
+            _make_entry("d_nan", is_dir=True, mtime=math.nan),
+            _make_entry("f_none", mtime=None),
+            _make_entry("f10", mtime=100.0),
+            _make_entry("f2", mtime=100.0),
+            _make_entry("f_new", mtime=300.0),
+            _make_entry("f_zero", mtime=0.0),
+            _make_entry("f_nan", mtime=math.nan),
+        ]
+        data_module.sort_entries(entries, "modified", "asc")
+        self.assertEqual(
+            [e.name for e in entries],
+            [
+                "d_old", "d_new", "d_nan", "d_zero",
+                "f2", "f10", "f_new", "f_nan", "f_none", "f_zero",
+            ],
+        )
+        data_module.sort_entries(entries, "modified", "desc")
+        self.assertEqual(
+            [e.name for e in entries],
+            [
+                "d_new", "d_old", "d_nan", "d_zero",
+                "f_new", "f2", "f10", "f_nan", "f_none", "f_zero",
+            ],
+        )
+
+    def test_size_folders_name_asc_zero_known_unknown_last(self):
+        entries = [
+            _make_entry("d10", is_dir=True, size=999),
+            _make_entry("d2", is_dir=True, size=1),
+            _make_entry("f_neg", size=-1),
+            _make_entry("f_none", size=None),
+            _make_entry("f_ten", size=10),
+            _make_entry("f_zero", size=0),
+            _make_entry("f10", size=50),
+            _make_entry("f2", size=50),
+        ]
+        data_module.sort_entries(entries, "size", "asc")
+        self.assertEqual(
+            [e.name for e in entries],
+            [
+                "d2", "d10",
+                "f_zero", "f_ten", "f2", "f10", "f_neg", "f_none",
+            ],
+        )
+        data_module.sort_entries(entries, "size", "desc")
+        self.assertEqual(
+            [e.name for e in entries],
+            [
+                "d2", "d10",
+                "f2", "f10", "f_ten", "f_zero", "f_neg", "f_none",
+            ],
+        )
+
+    def test_type_folders_name_asc_octet_empty_none_last(self):
+        entries = [
+            _make_entry("d10", is_dir=True, content_type="inode/directory"),
+            _make_entry("d2", is_dir=True, content_type="inode/directory"),
+            _make_entry("f_empty", content_type=""),
+            _make_entry("f_none", content_type=None),
+            _make_entry("f_octet", content_type="application/octet-stream"),
+            _make_entry("f_pdf", content_type="  Application/PDF "),
+            _make_entry("f10", content_type="text/plain"),
+            _make_entry("f2", content_type="text/plain"),
+        ]
+        data_module.sort_entries(entries, "type", "asc")
+        self.assertEqual(
+            [e.name for e in entries],
+            [
+                "d2", "d10",
+                "f_pdf", "f2", "f10", "f_empty", "f_none", "f_octet",
+            ],
+        )
+        data_module.sort_entries(entries, "type", "desc")
+        self.assertEqual(
+            [e.name for e in entries],
+            [
+                "d2", "d10",
+                "f2", "f10", "f_pdf", "f_empty", "f_none", "f_octet",
+            ],
+        )
+
+    def test_invalid_criterion_and_direction_fall_back_to_default(self):
+        entries = [_make_entry("file10.txt"), _make_entry("file2.txt")]
+        data_module.sort_entries(entries, "bogus", "sideways")
+        self.assertEqual([e.name for e in entries], ["file2.txt", "file10.txt"])
+
+    def test_list_directory_accepts_sort_args(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            small = os.path.join(tmp, "a_small.txt")
+            large = os.path.join(tmp, "z_large.txt")
+            os.makedirs(os.path.join(tmp, "folder"))
+            with open(small, "wb") as handle:
+                handle.write(b"1")
+            with open(large, "wb") as handle:
+                handle.write(b"1" * 100)
+            os.utime(small, (1700000100, 1700000100))
+            os.utime(large, (1700000000, 1700000000))
+
+            by_size_desc = list_directory(tmp, sort_by="size", sort_order="desc")
+            self.assertEqual(
+                [e.name for e in by_size_desc],
+                ["folder", "z_large.txt", "a_small.txt"],
+            )
+            by_mtime_asc = list_directory(tmp, sort_by="modified", sort_order="asc")
+            self.assertEqual(
+                [e.name for e in by_mtime_asc],
+                ["folder", "z_large.txt", "a_small.txt"],
+            )
+
+    def test_list_directory_async_keeps_four_arg_signature(self):
+        params = list(inspect.signature(list_directory_async).parameters)
+        self.assertEqual(params, ["path", "show_hidden", "cancellable", "callback"])
+
+
+class ColumnSortPreferenceTests(unittest.TestCase):
+    """Per-folder sort store: roundtrip, independence, reset, attribute, cache."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.store = os.path.join(self.tmp.name, "sorts.json")
+        self.folder = os.path.join(self.tmp.name, "folder")
+        os.makedirs(self.folder)
+        self._old_flags = data_module._preference_flags
+        data_module._preference_flags = lambda ignore, inherit: (bool(ignore), False)
+        self.addCleanup(setattr, data_module, "_preference_flags", self._old_flags)
+        preference_module._reset_caches()
+
+    def test_default_without_record(self):
+        self.assertEqual(
+            data_module.resolve_column_sort(self.folder, store_path=self.store, ignore_metadata=False),
+            data_module.DEFAULT_SORT,
+        )
+
+    def test_roundtrip_and_no_parent_walk(self):
+        child = os.path.join(self.folder, "child")
+        os.makedirs(child)
+        data_module.set_column_sort(self.folder, "modified", "desc", store_path=self.store)
+        self.assertEqual(
+            data_module.resolve_column_sort(self.folder, self.store, False),
+            ("modified", "desc"),
+        )
+        self.assertEqual(
+            data_module.resolve_column_sort(child, self.store, False),
+            data_module.DEFAULT_SORT,
+        )
+        with open(self.store, encoding="utf-8") as handle:
+            self.assertEqual(json.load(handle)[os.path.abspath(self.folder)], "modified:desc")
+
+    def test_none_resets(self):
+        data_module.set_column_sort(self.folder, "size", "desc", store_path=self.store)
+        data_module.set_column_sort(self.folder, None, store_path=self.store)
+        self.assertEqual(
+            data_module.resolve_column_sort(self.folder, self.store, False),
+            data_module.DEFAULT_SORT,
+        )
+        with open(self.store, encoding="utf-8") as handle:
+            self.assertNotIn(self.folder, json.load(handle))
+
+    def test_ignore_metadata_returns_default(self):
+        data_module.set_column_sort(self.folder, "type", "desc", store_path=self.store)
+        self.assertEqual(
+            data_module.resolve_column_sort(self.folder, self.store, True),
+            data_module.DEFAULT_SORT,
+        )
+
+    def test_attribute_beats_store_and_invalid_attribute_falls_through(self):
+        data_module.set_column_sort(self.folder, "size", "asc", store_path=self.store)
+        try:
+            Gio.File.new_for_path(self.folder).set_attribute_string(
+                data_module.SORT_METADATA_KEY, "modified:desc", Gio.FileQueryInfoFlags.NONE, None
+            )
+        except Exception:
+            self.skipTest("metadata attributes unavailable")
+        self.assertEqual(
+            data_module.resolve_column_sort(self.folder, self.store, False),
+            ("modified", "desc"),
+        )
+        Gio.File.new_for_path(self.folder).set_attribute_string(
+            data_module.SORT_METADATA_KEY, "bogus:token", Gio.FileQueryInfoFlags.NONE, None
+        )
+        self.assertEqual(
+            data_module.resolve_column_sort(self.folder, self.store, False),
+            ("size", "asc"),
+        )
+
+    def test_cache_invalidated_by_external_write_and_invalid_tokens_ignored(self):
+        data_module.set_column_sort(self.folder, "size", "asc", store_path=self.store)
+        self.assertEqual(
+            data_module.resolve_column_sort(self.folder, self.store, False),
+            ("size", "asc"),
+        )
+        try:
+            Gio.File.new_for_path(self.folder).set_attribute_string(
+                data_module.SORT_METADATA_KEY, "", Gio.FileQueryInfoFlags.NONE, None
+            )
+        except Exception:
+            pass
+        with open(self.store, "w", encoding="utf-8") as handle:
+            json.dump({self.folder: "type:desc", "pad": "name:asc"}, handle)
+        self.assertEqual(
+            data_module.resolve_column_sort(self.folder, self.store, False),
+            ("type", "desc"),
+        )
+        time.sleep(0.01)
+        with open(self.store, "w", encoding="utf-8") as handle:
+            json.dump({self.folder: "invalid:nope", "other": 123}, handle)
+            handle.write("\n")
+        self.assertEqual(
+            data_module.resolve_column_sort(self.folder, self.store, False),
+            data_module.DEFAULT_SORT,
+        )
+
+    def test_invalid_inputs_raise_value_error(self):
+        with self.assertRaises(ValueError):
+            data_module.set_column_sort("sftp://example.invalid/dir", "name", "asc", self.store)
+        with self.assertRaises(ValueError):
+            data_module.set_column_sort(self.folder, "name", None, self.store)
+        with self.assertRaises(ValueError):
+            data_module.set_column_sort(self.folder, "bogus", "asc", self.store)
+        with self.assertRaises(ValueError):
+            data_module.set_column_sort(self.folder, "size", "up", self.store)
+        self.assertEqual(
+            data_module.resolve_column_sort("sftp://example.invalid/dir", self.store, False),
+            data_module.DEFAULT_SORT,
+        )
+
+    def test_data_reexports_match(self):
+        from miller import listing as listing_module
+        from miller import transfer as transfer_module
+
+        expected = (
+            "SORT_CRITERIA",
+            "SORT_DIRECTIONS",
+            "DEFAULT_SORT_CRITERION",
+            "DEFAULT_SORT_DIRECTION",
+            "DEFAULT_SORT",
+            "sort_entries",
+            "SORT_METADATA_KEY",
+            "DEFAULT_SORT_STORE_PATH",
+            "resolve_column_sort",
+            "set_column_sort",
+            "is_directory_writable",
+        )
+        for name in expected:
+            self.assertIn(name, data_module.__all__)
+        self.assertIs(data_module.sort_entries, listing_module.sort_entries)
+        self.assertIs(data_module.SORT_CRITERIA, listing_module.SORT_CRITERIA)
+        self.assertIs(data_module.SORT_DIRECTIONS, listing_module.SORT_DIRECTIONS)
+        self.assertIs(data_module.DEFAULT_SORT, listing_module.DEFAULT_SORT)
+        self.assertIs(data_module.resolve_column_sort, preference_module.resolve_column_sort)
+        self.assertIs(data_module.set_column_sort, preference_module.set_column_sort)
+        self.assertEqual(data_module.SORT_METADATA_KEY, "metadata::nemo-miller-columns-sort")
+        self.assertEqual(
+            data_module.DEFAULT_SORT_STORE_PATH,
+            os.path.abspath(os.path.expanduser("~/.config/nemo-miller-columns/column_sorts.json")),
+        )
+        self.assertIs(data_module.is_directory_writable, transfer_module.is_directory_writable)
+
+
+class DirectoryWritableTests(unittest.TestCase):
+    """Directory writability helper via Gio access::can-write with POSIX fallback."""
+
+    def test_is_directory_writable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertTrue(data_module.is_directory_writable(tmp))
+            self.assertTrue(data_module.is_directory_writable(Gio.File.new_for_path(tmp).get_uri()))
+            missing = os.path.join(tmp, "missing")
+            self.assertFalse(data_module.is_directory_writable(missing))
+            file_path = os.path.join(tmp, "file.txt")
+            with open(file_path, "w", encoding="utf-8") as handle:
+                handle.write("x")
+            self.assertFalse(data_module.is_directory_writable(file_path))
+            self.assertFalse(data_module.is_directory_writable("sftp://example.invalid/dir"))
+
+            locked = os.path.join(tmp, "locked")
+            os.makedirs(locked)
+            os.chmod(locked, 0o555)
+            try:
+                if os.access(locked, os.W_OK):
+                    self.skipTest("process can write a mode 0555 directory")
+                self.assertFalse(data_module.is_directory_writable(locked))
+            finally:
+                os.chmod(locked, 0o755)
 
 
 if __name__ == "__main__":

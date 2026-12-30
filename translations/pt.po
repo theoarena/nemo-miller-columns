@@ -145,3 +145,28 @@ msgstr "Anterior"
 
 msgid "Next"
 msgstr "Próximo"
+
+msgid "Sort"
+msgstr "Ordenar"
+
+msgid "Sort by"
+msgstr "Ordenar por"
+
+msgid "Direction"
+msgstr "Direção"
+
+msgid "Name"
+msgstr "Nome"
+
+msgid "Ascending"
+msgstr "Crescente"
+
+msgid "Descending"
+msgstr "Decrescente"
+
+msgid "Sort: %s, %s"
+msgstr "Ordenar: %s, %s"
+
+msgid "Folder is read-only"
+msgstr "A pasta é somente leitura"
+

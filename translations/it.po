@@ -149,3 +149,28 @@ msgstr "Precedente"
 
 msgid "Next"
 msgstr "Successivo"
+
+msgid "Sort"
+msgstr "Ordina"
+
+msgid "Sort by"
+msgstr "Ordina per"
+
+msgid "Direction"
+msgstr "Direzione"
+
+msgid "Name"
+msgstr "Nome"
+
+msgid "Ascending"
+msgstr "Crescente"
+
+msgid "Descending"
+msgstr "Decrescente"
+
+msgid "Sort: %s, %s"
+msgstr "Ordina: %s, %s"
+
+msgid "Folder is read-only"
+msgstr "La cartella è di sola lettura"
+
