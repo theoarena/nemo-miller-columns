@@ -979,10 +979,13 @@ class DataAndThemeTests(unittest.TestCase):
             ".mc-sort-popover",
             ".mc-sort-section-label",
             ".mc-sort-option",
-            ".mc-column.mc-column-last",
             ".mc-column-right-margin",
         ):
             self.assertIn(token, css)
+        self.assertNotIn(".mc-column-last", css)
+        margin_block = css.split(".mc-column-right-margin {", 1)[1].split("}", 1)[0]
+        self.assertNotIn("@theme_base_color", margin_block)
+        self.assertIn("background-color: transparent;", margin_block)
         self.assertIn(
             ".mc-rename-entry,\n.mc-rename-entry:focus {",
             css,

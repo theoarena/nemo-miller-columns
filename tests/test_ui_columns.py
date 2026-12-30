@@ -4465,16 +4465,15 @@ class MillerColumnsUiTests(unittest.TestCase):
             self.assertTrue(margin.get_visible())
             self.assertEqual(margin.get_preferred_width()[1], COLUMN_RIGHT_MARGIN)
             self.assertEqual(margin.get_allocation().width, COLUMN_RIGHT_MARGIN)
-            self.assertTrue(view.columns[0].get_style_context().has_class("mc-column-last"))
+            self.assertFalse(any(c.get_style_context().has_class("mc-column-last") for c in view.columns))
 
-            # Append A then B: margin and mc-column-last stay strictly at the end.
+            # Append A then B: margin stays strictly at the end.
             view.columns[0].select_name("A")
             view.flush_selection()
             wait_loaded(view.columns[1])
             pump()
             self.assertEqual(view.columns_box.get_children(), [view.columns[0], view.columns[1], margin])
-            self.assertFalse(view.columns[0].get_style_context().has_class("mc-column-last"))
-            self.assertTrue(view.columns[1].get_style_context().has_class("mc-column-last"))
+            self.assertFalse(any(c.get_style_context().has_class("mc-column-last") for c in view.columns))
 
             view.columns[1].select_name("B")
             view.flush_selection()
@@ -4484,9 +4483,7 @@ class MillerColumnsUiTests(unittest.TestCase):
                 view.columns_box.get_children(),
                 [view.columns[0], view.columns[1], view.columns[2], margin],
             )
-            self.assertFalse(view.columns[0].get_style_context().has_class("mc-column-last"))
-            self.assertFalse(view.columns[1].get_style_context().has_class("mc-column-last"))
-            self.assertTrue(view.columns[2].get_style_context().has_class("mc-column-last"))
+            self.assertFalse(any(c.get_style_context().has_class("mc-column-last") for c in view.columns))
 
             # Prune by selecting sibling C.
             view.columns[0].select_name("C")
@@ -4494,27 +4491,27 @@ class MillerColumnsUiTests(unittest.TestCase):
             wait_loaded(view.columns[1])
             pump()
             self.assertEqual(view.columns_box.get_children(), [view.columns[0], view.columns[1], margin])
-            self.assertFalse(view.columns[0].get_style_context().has_class("mc-column-last"))
-            self.assertTrue(view.columns[1].get_style_context().has_class("mc-column-last"))
+            self.assertFalse(any(c.get_style_context().has_class("mc-column-last") for c in view.columns))
 
-            # File preview removes margin and clears mc-column-last.
+            # File preview removes margin.
             view.columns[0].select_name("f1.txt")
             view.flush_selection()
             pump()
             self.assertIsNone(margin.get_parent())
             self.assertFalse(margin.get_visible())
-            self.assertFalse(any(c.get_style_context().has_class("mc-column-last") for c in view.columns))
 
-            # Closing preview restores margin.
+            # Closing preview restores margin and last column keeps its normal border.
             view.columns[0].select_name("C")
             view.flush_selection()
             wait_loaded(view.columns[1])
             pump()
             self.assertIs(view.columns_box.get_children()[-1], margin)
             self.assertTrue(margin.get_visible())
-            self.assertTrue(view.columns[-1].get_style_context().has_class("mc-column-last"))
+            last_style = view.columns[-1].get_style_context()
+            self.assertFalse(last_style.has_class("mc-column-last"))
+            self.assertEqual(last_style.get_property("border-right-width", Gtk.StateFlags.NORMAL), 1)
 
-            # Multi-selection summary also removes margin and clears mc-column-last.
+            # Multi-selection summary also removes margin.
             col0 = view.columns[0]
             col0._set_selection(
                 [_row_named(col0, "f1.txt"), _row_named(col0, "f2.txt")],
@@ -4523,7 +4520,6 @@ class MillerColumnsUiTests(unittest.TestCase):
             pump()
             self.assertIsNone(margin.get_parent())
             self.assertFalse(margin.get_visible())
-            self.assertFalse(any(c.get_style_context().has_class("mc-column-last") for c in view.columns))
 
             # Clearing preview back to folder restores margin.
             col0.select_name("C")

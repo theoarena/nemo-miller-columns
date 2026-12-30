@@ -42,7 +42,7 @@ class ConfigContractTest(unittest.TestCase):
         self.assertEqual(config.ROW_ICON_SIZE, 16)
         self.assertEqual(config.EMBLEM_ICON_SIZE, 8)
         self.assertEqual(config.MENU_ICON_SIZE, 16)
-        self.assertEqual(config.HEADER_ACTION_ICON_SIZE, 22)
+        self.assertEqual(config.HEADER_ACTION_ICON_SIZE, 16)
 
 
 if __name__ == "__main__":

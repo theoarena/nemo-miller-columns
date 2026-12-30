@@ -69,7 +69,7 @@ COLUMN_RIGHT_MARGIN = 12
 # Column header action button icon pixel size.
 #
 # @tags: #type/constant #format/int #scope/widget #scope/shared #action/render
-HEADER_ACTION_ICON_SIZE = 22
+HEADER_ACTION_ICON_SIZE = 16
 
 # Minimum reported by the board scrolled window so Nemo can shrink.
 #

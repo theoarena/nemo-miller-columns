@@ -472,21 +472,13 @@ class MillerColumnsView(Gtk.EventBox):
         self._right_margin.set_overflow(viewport_width > 1 and columns_width > viewport_width)
 
     def _sync_right_margin(self) -> None:
-        """Maintain ``mc-column-last`` and the trailing ``_right_margin`` spacer.
+        """Maintain the trailing ``_right_margin`` spacer at the strip's end.
 
         @tags: #scope/widget #action/render #type/helper
         """
         if self._dead:
             return
         preview_open = self._preview_scroll.get_parent() is self.columns_box
-        last_column = self.columns[-1] if (self.columns and not preview_open) else None
-        for column in self.columns:
-            style = column.get_style_context()
-            if column is last_column:
-                if not style.has_class("mc-column-last"):
-                    style.add_class("mc-column-last")
-            elif style.has_class("mc-column-last"):
-                style.remove_class("mc-column-last")
 
         if preview_open or not self.columns:
             parent = self._right_margin.get_parent()

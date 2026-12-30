@@ -83,12 +83,8 @@ def build_css() -> str:
   border-right-color: alpha(@theme_fg_color, 0.12);  
 }
 
-.mc-column.mc-column-last {
-  border-right-width: 0;
-}
-
 .mc-column-right-margin {
-  background-color: @theme_base_color;
+  background-color: transparent;
 }
 
 .mc-column-resize-handle {
