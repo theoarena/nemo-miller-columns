@@ -1,0 +1,151 @@
+# Italian translations for miller.
+# msgid is English. it_IT resolves to this file.
+msgid ""
+msgstr ""
+"Project-Id-Version: miller 0.1.0\n"
+"PO-Revision-Date: 2026-12-27 17:57\n"
+"Last-Translator: Michele De Lorenzo <michele.delorenzo10@gmail.com>\n"
+"Language-Team: Italian\n"
+"Language: it\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=2; plural=(n != 1);\n"
+"X-Generator: Poedit 3.6\n"
+
+msgid "%d item"
+msgid_plural "%d items"
+msgstr[0] "%d oggetto"
+msgstr[1] "%d oggetti"
+
+msgid "%d item selected"
+msgid_plural "%d items selected"
+msgstr[0] "%d oggetto selezionato"
+msgstr[1] "%d oggetti selezionati"
+
+msgid "%d folder"
+msgid_plural "%d folders"
+msgstr[0] "%d cartella"
+msgstr[1] "%d cartelle"
+
+msgid "%d file"
+msgid_plural "%d files"
+msgstr[0] "%d file"
+msgstr[1] "%d file"
+
+msgid "Empty folder"
+msgstr "Cartella vuota"
+
+msgid "Loading…"
+msgstr "Caricamento…"
+
+msgid "New Folder"
+msgstr "Nuova Cartella"
+
+msgid "Open"
+msgstr "Apri"
+
+msgid "Open With"
+msgstr "Apri con"
+
+msgid "Open in New Tab"
+msgstr "Apri in una nuova scheda"
+
+msgid "Open in New Window"
+msgstr "Apri in una nuova finestra"
+
+msgid "Cut"
+msgstr "Taglia"
+
+msgid "Copy"
+msgstr "Copia"
+
+msgid "Paste"
+msgstr "Incolla"
+
+msgid "Rename…"
+msgstr "Rinomina…"
+
+msgid "Move to Trash"
+msgstr "Sposta nel Cestino"
+
+msgid "Copy Path"
+msgstr "Copia Percorso"
+
+msgid "Properties"
+msgstr "Proprietà"
+
+msgid "Scripts"
+msgstr "Script"
+
+msgid "Other Application…"
+msgstr "Altra Applicazione…"
+
+msgid "Move Here"
+msgstr "Muovi qui"
+
+msgid "Copy Here"
+msgstr "Copia qui"
+
+msgid "Link Here"
+msgstr "Crea un link simbolico qui"
+
+msgid "Cancel"
+msgstr "Annulla"
+
+msgid "INFORMATION"
+msgstr "INFORMAZIONI"
+
+msgid "Type"
+msgstr "Tipo"
+
+msgid "Size"
+msgstr "Dimensione"
+
+msgid "Created"
+msgstr "Creato"
+
+msgid "Modified"
+msgstr "Modificato"
+
+msgid "Last access"
+msgstr "Ultimo accesso"
+
+msgid "Permissions"
+msgstr "Permessi"
+
+msgid "Path"
+msgstr "Percorso"
+
+msgid "No file selected"
+msgstr "Nessun file selezionato"
+
+msgid "Miller Columns (Ctrl+4)"
+msgstr "Colonne Miller (Ctrl+4)"
+
+msgid "New Document"
+msgstr "Nuovo Documento"
+
+msgid "Empty Document"
+msgstr "Documento Vuoto"
+
+msgid "Open in Terminal"
+msgstr "Apri nel Terminale"
+
+msgid "Open as Root"
+msgstr "Apri come Root"
+
+msgid "Play"
+msgstr "Riproduci"
+
+msgid "Pause"
+msgstr "Pausa"
+
+msgid "Page %d of %d"
+msgstr "Pagina %d di %d"
+
+msgid "Previous"
+msgstr "Precedente"
+
+msgid "Next"
+msgstr "Successivo"

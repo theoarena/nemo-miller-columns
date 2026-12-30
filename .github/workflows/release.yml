@@ -1,0 +1,199 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions: {}
+
+concurrency:
+  group: release-pages
+  cancel-in-progress: false
+
+jobs:
+  build-and-verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    # Optional repository variables; when unset, packaging/release.py derives
+    # metadata from the standard GitHub Actions context.
+    env:
+      RELEASE_MAINTAINER: ${{ vars.RELEASE_MAINTAINER }}
+      RELEASE_HOMEPAGE: ${{ vars.RELEASE_HOMEPAGE }}
+      RELEASE_REPO_URL: ${{ vars.RELEASE_REPO_URL }}
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Check required APT signing secret
+        env:
+          APT_GPG_PRIVATE_KEY: ${{ secrets.APT_GPG_PRIVATE_KEY }}
+        run: |
+          set +x
+          if [ -z "$APT_GPG_PRIVATE_KEY" ]; then
+            echo "::error::Missing required APT_GPG_PRIVATE_KEY secret. Aborting without publishing." >&2
+            exit 1
+          fi
+
+      - name: Verify release immutability
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          if err="$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" 2>&1 >/dev/null)"; then
+            echo "::error::Release $RELEASE_TAG already exists. Releases are immutable; bump the version and create a new tag." >&2
+            exit 1
+          elif ! printf '%s' "$err" | grep -qi 'release not found'; then
+            echo "::error::Failed to verify release immutability for $RELEASE_TAG: $err" >&2
+            exit 1
+          fi
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            nemo \
+            nemo-python \
+            gir1.2-nemo-3.0 \
+            python3-gi \
+            python3-gi-cairo \
+            gir1.2-gtk-3.0 \
+            gir1.2-poppler-0.18 \
+            gir1.2-gstreamer-1.0 \
+            gir1.2-gst-plugins-base-1.0 \
+            gstreamer1.0-plugins-good \
+            gstreamer1.0-gtk3 \
+            xvfb \
+            apt-utils \
+            dpkg-dev \
+            gnupg \
+            python3-yaml
+
+      - name: Verify version and changelog consistency
+        id: version
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          VERSION="$(python3 packaging/release.py check-version --tag "$RELEASE_TAG")"
+          printf 'version=%s\n' "$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Run tests
+        run: xvfb-run -a python3 -m unittest discover -s tests
+
+      - name: Build .deb package and checksums
+        run: |
+          python3 packaging/release.py build-deb --output-dir dist
+          cd dist && sha256sum -c SHA256SUMS
+
+      - name: Fetch previously published .deb assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p existing-debs
+          # ponytail: covers up to 100 releases; paginate via gh api if >100 accumulate.
+          # gh release list --json does not expose assets, so check each non-draft release via view.
+          tags="$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName,isDraft,isPrerelease --jq '.[] | select(.isDraft == false and .isPrerelease == false) | .tagName')"
+          while IFS= read -r tag; do
+            [ -n "$tag" ] || continue
+            has_deb="$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets --jq 'any(.assets[]?; .name | endswith(".deb"))')"
+            if [ "$has_deb" = "true" ]; then
+              gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern '*.deb' --dir existing-debs
+            fi
+          done <<< "$tags"
+
+      - name: Build and verify GPG-signed APT repository
+        env:
+          APT_GPG_PRIVATE_KEY: ${{ secrets.APT_GPG_PRIVATE_KEY }}
+          APT_GPG_PASSPHRASE: ${{ secrets.APT_GPG_PASSPHRASE }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set +x
+          GNUPGHOME="$(mktemp -d)"
+          chmod 700 "$GNUPGHOME"
+          export GNUPGHOME
+          trap 'gpgconf --kill gpg-agent >/dev/null 2>&1 || true; rm -rf "$GNUPGHOME"' EXIT
+          printf '%s\n' "$APT_GPG_PRIVATE_KEY" | gpg --batch --import >/dev/null
+          unset APT_GPG_PRIVATE_KEY
+          python3 packaging/release.py build-apt-repo \
+            --deb "dist/nemo-miller-columns_${VERSION}_all.deb" \
+            --existing-debs-dir existing-debs \
+            --output-dir pages-site \
+            --gpg-passphrase-env APT_GPG_PASSPHRASE
+          unset APT_GPG_PASSPHRASE
+          python3 packaging/release.py verify-apt-repo --apt-dir pages-site/apt
+
+      - name: Extract release notes
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: python3 packaging/release.py release-notes --version "$VERSION" > dist/release-notes.md
+
+      - name: Upload release assets
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-assets
+          path: |
+            dist/*.deb
+            dist/SHA256SUMS
+            dist/release-notes.md
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3
+        with:
+          path: pages-site
+
+  publish-release:
+    needs: build-and-verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-assets
+          path: dist
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.build-and-verify.outputs.version }}
+        run: |
+          if err="$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" 2>&1 >/dev/null)"; then
+            echo "::error::Release $RELEASE_TAG already exists. Releases are immutable; bump the version and create a new tag." >&2
+            exit 1
+          elif ! printf '%s' "$err" | grep -qi 'release not found'; then
+            echo "::error::Failed to verify release immutability for $RELEASE_TAG: $err" >&2
+            exit 1
+          fi
+          gh release create "$RELEASE_TAG" dist/*.deb dist/SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Miller Columns for Nemo ${VERSION}" \
+            --notes-file dist/release-notes.md \
+            --verify-tag
+
+  deploy-pages:
+    needs: [build-and-verify, publish-release]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    steps:
+      - name: Configure Pages
+        uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5
+
+      - id: deployment
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4

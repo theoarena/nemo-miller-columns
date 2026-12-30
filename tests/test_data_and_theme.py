@@ -310,7 +310,7 @@ class ColumnWidthPreferenceTests(unittest.TestCase):
 
 class DataAndThemeTests(unittest.TestCase):
     def test_package_exports(self):
-        self.assertEqual(miller.__version__, "1.0.0")
+        self.assertEqual(miller.__version__, "1.1.0")
         self.assertEqual(miller.METADATA_KEY, METADATA_KEY)
         self.assertEqual(miller.METADATA_KEY, "metadata::nemo-miller-columns-view")
         self.assertEqual(miller.RESERVED_VIEW_KEY, RESERVED_VIEW_KEY)

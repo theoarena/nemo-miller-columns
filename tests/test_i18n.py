@@ -35,6 +35,18 @@ class I18nTests(unittest.TestCase):
         self.assertEqual(_("Empty folder"), "Pasta vazia")
         self.assertEqual(_("Loading…"), "Carregando…")
 
+    def test_it_catalog_loading_and_plurals(self):
+        install(languages=["it"])
+        self.assertEqual(_("Empty folder"), "Cartella vuota")
+        self.assertEqual(_("Open in Terminal"), "Apri nel Terminale")
+        self.assertEqual(ngettext("%d item", "%d items", 1) % 1, "1 oggetto")
+        self.assertEqual(ngettext("%d item", "%d items", 2) % 2, "2 oggetti")
+
+    def test_it_IT_uses_it_catalog(self):
+        install(languages=["it_IT"])
+        self.assertEqual(_("Empty folder"), "Cartella vuota")
+        self.assertEqual(_("Open in Terminal"), "Apri nel Terminale")
+
     def test_missing_language_returns_english_msgid(self):
         install(languages=["ru"])
         self.assertEqual(_("Empty folder"), "Empty folder")

@@ -1,14 +1,15 @@
 # Changelog
 
-## [Latest]
+## [1.1.0] - 2026-12-30
 
 ### Added
 - **Media player:** Selecting a video or audio file opens a paused player. Videos show the Nemo thumbnail when one exists, otherwise the first frame. Both have a seek bar and a circular play/pause control. Nothing autoplays.
 - **PDF preview:** Pages render on a white paper background so black text stays visible on dark themes.
-
 - **Rich preview:** Markdown is formatted in the preview pane. PDFs show the first page (with previous/next). Audio and video show a Play button and start only when you press it. If the optional libraries are not installed, the pane keeps the file icon and metadata.
 - **Folder menu:** Right-click an empty area to open a terminal in that folder, open the folder as root, or create a document from your Templates folder.
 - **Individual column resizing:** Drag the right edge of any column to adjust its width. The separator highlights with the theme accent color on hover, and double-clicking it resets the column back to its default size. Your preferred width is automatically remembered per folder.
+- **Italian localization:** Complete Italian (`it`) interface translations, contributed by Michele De Lorenzo.
+- **APT repository & Debian package:** Signed APT repository for Linux Mint, Ubuntu, Debian, and LMDE (`nemo-miller-columns`) with automatic updates via `apt` / Update Manager.
 
 ### Improved
 - **Inline rename (`F2`):** When renaming a file with an extension, only the filename stem is selected automatically so you don't accidentally overwrite the extension. The text field also reliably retains keyboard focus while typing.

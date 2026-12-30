@@ -10,6 +10,54 @@ The view runs in-process through GTK 3 and nemo-python.
 
 ## Install
 
+### Recommended: APT repository (automatic updates)
+
+Install `nemo-miller-columns` once via APT to receive future updates automatically alongside your regular system updates (with `apt` or Linux Mint's Update Manager) — no GitHub account, cloning, or re-running an installer needed.
+
+Supported distributions: **Linux Mint, Ubuntu, Debian, and LMDE**.
+
+> **Already installed with `install.sh`?**
+> Run `./install.sh --uninstall` first so no user-level copy in `~/.local/share/nemo-python/extensions` shadows the system package.
+
+This one-time setup downloads the repository's public signing key to `/etc/apt/keyrings/nemo-miller-columns.gpg` and writes the APT source entry to `/etc/apt/sources.list.d/nemo-miller-columns.list`. Only this one-time setup and package install or upgrade steps use `sudo`.
+
+1. Add the signing key and APT source:
+
+```bash
+sudo install -d -m 0755 /etc/apt/keyrings
+curl -fsSL https://theoarena.github.io/nemo-miller-columns/apt/KEY.gpg | sudo tee /etc/apt/keyrings/nemo-miller-columns.gpg > /dev/null
+sudo chmod 0644 /etc/apt/keyrings/nemo-miller-columns.gpg
+echo "deb [arch=all signed-by=/etc/apt/keyrings/nemo-miller-columns.gpg] https://theoarena.github.io/nemo-miller-columns/apt stable main" | sudo tee /etc/apt/sources.list.d/nemo-miller-columns.list > /dev/null
+```
+
+2. Install `nemo-miller-columns`:
+
+```bash
+sudo apt update
+sudo apt install nemo-miller-columns
+```
+
+Poppler and GStreamer preview packages are installed automatically as recommended dependencies. If recommended packages are omitted, PDF and media previews fall back cleanly to their themed icon.
+
+3. Restart Nemo (`nemo -q`, or close and reopen Nemo, or log out and back in), then turn on Miller Columns using the toolbar button or `Ctrl+4`.
+
+#### Verify repository & signing key
+
+- **Repository URL:** `https://theoarena.github.io/nemo-miller-columns/apt`
+- **Public key URL:** `https://theoarena.github.io/nemo-miller-columns/apt/KEY.gpg`
+- **Signing identity:** `nemo-miller-columns APT`
+- **Expected fingerprint:** `CCF8F3B02FE493774FCC0AC2EFCA3D0A659555B0`
+
+Verify the downloaded key fingerprint locally:
+
+```bash
+gpg --show-keys --with-fingerprint /etc/apt/keyrings/nemo-miller-columns.gpg
+```
+
+### Manual fallback: install.sh (manual updates)
+
+Intended for development or distributions outside Linux Mint, Ubuntu, Debian, and LMDE. Manual installs do **not** auto-update; to update later, download the latest release and re-run `./install.sh`.
+
 You can install by double-clicking `install.sh` in Nemo (choose **Run** or **Run in Terminal**) or from a terminal:
 
 ```bash
@@ -20,13 +68,41 @@ The installer opens a terminal if needed, checks and installs missing system dep
 
 Once installed, you can safely delete the downloaded folder.
 
+## Updates
+
+- **APT installs:** updates arrive automatically with your regular system updates (`sudo apt update && sudo apt upgrade`, or through Linux Mint's Update Manager).
+- **Manual (`install.sh`) installs:** download the latest release and re-run `./install.sh`.
+
 ## Uninstall
+
+### APT package
+
+```bash
+sudo apt remove nemo-miller-columns
+```
+
+Existing folder preferences and Nemo settings stay in place.
+
+Optionally remove the repository entry and signing key as well:
+
+```bash
+sudo rm -f /etc/apt/sources.list.d/nemo-miller-columns.list /etc/apt/keyrings/nemo-miller-columns.gpg
+```
+
+### Manual (`install.sh`) install
 
 ```bash
 ./install.sh --uninstall
 ```
 
 This removes the installed extension files from `~/.local/share/nemo-python/extensions`. Settings already stored by Nemo stay in place.
+
+## Troubleshooting
+
+- **Old manual copy shadowing the package:** run `./install.sh --uninstall` and restart Nemo so the system package in `/usr/share/nemo-python/extensions` takes effect.
+- **Extension not visible after install:** restart Nemo with `nemo -q` (or close and reopen it, or log out and back in).
+- **Unsupported distribution:** APT packages target Linux Mint, Ubuntu, Debian, and LMDE; on other distros (Fedora, Arch, openSUSE), use `./install.sh`.
+- **Missing PDF or media previews:** if recommended packages were skipped (for example with `--no-install-recommends`), install `gir1.2-poppler-0.18 gir1.2-gstreamer-1.0 gir1.2-gst-plugins-base-1.0 gstreamer1.0-plugins-good gstreamer1.0-gtk3` (and optionally `gstreamer1.0-plugins-bad gstreamer1.0-libav` for extra codecs).
 
 ## Features
 
@@ -50,7 +126,7 @@ Selecting a file shows its metadata and a preview:
 - **PDF:** rendered page preview with previous/next navigation (uses Poppler).
 - **Audio and video:** paused media player with a seek bar and play/pause control (uses GStreamer with `gtksink`).
 
-`install.sh` installs the Poppler and GStreamer packages optionally; if they are missing, PDF and media files fall back to their themed icon.
+APT installs Poppler and GStreamer preview packages automatically as recommended dependencies, and `install.sh` installs them optionally; if they are missing, PDF and media files fall back to their themed icon.
 
 ### Folder preference
 
@@ -61,11 +137,10 @@ applies to the window and is not written onto the folder.
 
 ### Language
 
-The interface default language is English.
-New languages can be added in [`translations/`](translations/).
+The interface default language is English. Portuguese (`pt`) and Italian (`it`) translation catalogs are included, and new languages can be added in [`translations/`](translations/).
 
 ## Changelog
 
-See [CHANGELOG.md](CHANGELOG.md) for release history and details on recent updates.
+Current release: **1.1.0**. See [CHANGELOG.md](CHANGELOG.md) for release history and details on recent updates.
 
 [![ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/Q2O42A6NTE)
