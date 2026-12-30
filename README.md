@@ -110,6 +110,14 @@ This removes the installed extension files from `~/.local/share/nemo-python/exte
 
 Use the toolbar button or press Ctrl+4.
 
+### New folder from a column
+
+Use the New Folder button in a column header to create a subfolder directly inside that column.
+
+### Sort per folder
+
+Use the Sort button in a column header to sort that column by name, modification date, size, or type, in ascending or descending order. Each folder remembers its own sort choice independently from other folders.
+
 ### Search
 
 Type in a column to filter files and folders. Matching ignores case.
