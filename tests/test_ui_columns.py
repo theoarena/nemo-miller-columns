@@ -96,6 +96,54 @@ def pump():
             context.iteration(False)
 
 
+@contextlib.contextmanager
+def isolated_icon_theme(emblems=(), mimetypes=()):
+    """Run a test against a small private icon theme.
+
+    Minimal CI runners may ship only an empty hicolor theme, while developer
+    desktops provide full-color file icons and emblem names. Badge and
+    accent-tile tests need deterministic lookups instead of host state.
+    """
+    settings = Gtk.Settings.get_default()
+    theme = Gtk.IconTheme.get_default()
+    if settings is None or theme is None:
+        raise unittest.SkipTest("GTK icon theme unavailable")
+    old_name = settings.get_property("gtk-icon-theme-name")
+    old_path = list(theme.get_search_path())
+    name = "MillerColumnsTestTheme"
+    with tempfile.TemporaryDirectory() as tmp:
+        base = os.path.join(tmp, "icons")
+        theme_dir = os.path.join(base, name)
+        dirs = []
+        for folder, icon_names in (("emblems", emblems), ("mimetypes", mimetypes)):
+            icon_names = tuple(icon_names)
+            if not icon_names:
+                continue
+            rel = os.path.join("16x16", folder)
+            os.makedirs(os.path.join(theme_dir, rel))
+            dirs.append(rel)
+            pixbuf = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, True, 8, 16, 16)
+            pixbuf.fill(0xFF0000FF)
+            for icon_name in icon_names:
+                path = os.path.join(theme_dir, rel, f"{icon_name}.png")
+                pixbuf.savev(path, "png", [], [])
+        with open(os.path.join(theme_dir, "index.theme"), "w", encoding="utf-8") as handle:
+            handle.write("[Icon Theme]\n")
+            handle.write(f"Name={name}\n")
+            handle.write(f"Directories={','.join(dirs)}\n")
+            for rel in dirs:
+                handle.write(f"\n[{rel}]\nSize=16\nType=Fixed\n")
+        theme.set_search_path([base] + old_path)
+        settings.set_property("gtk-icon-theme-name", name)
+        theme.rescan_if_needed()
+        try:
+            yield
+        finally:
+            settings.set_property("gtk-icon-theme-name", old_name or "hicolor")
+            theme.set_search_path(old_path)
+            theme.rescan_if_needed()
+
+
 def pump_until(predicate, seconds=2.0):
     """Iterate the main context until ``predicate`` is true or time runs out."""
     deadline = time.monotonic() + seconds
@@ -1435,6 +1483,9 @@ class MillerColumnsUiTests(unittest.TestCase):
         self.assertIsNone(icon_tint(grey))
 
     def test_symbolic_icon_uses_accent_tile(self):
+        icon_theme = isolated_icon_theme(mimetypes=("application-pdf", "x-office-document"))
+        icon_theme.__enter__()
+        self.addCleanup(icon_theme.__exit__, None, None, None)
         with tempfile.TemporaryDirectory() as tmp:
             pdf = os.path.join(tmp, "spec.pdf")
             with open(pdf, "wb") as handle:
@@ -1853,6 +1904,9 @@ class MillerColumnsUiTests(unittest.TestCase):
             self.assertEqual(selection.uris, [entry.uri for entry in column.get_selected_entries()])
 
     def test_directory_row_paints_colored_file_and_emblems(self):
+        icon_theme = isolated_icon_theme(emblems=("emblem-favorite", "emblem-new"))
+        icon_theme.__enter__()
+        self.addCleanup(icon_theme.__exit__, None, None, None)
         with tempfile.TemporaryDirectory() as tmp:
             png = os.path.join(tmp, "folder-violet.png")
             with open(png, "wb") as handle:
